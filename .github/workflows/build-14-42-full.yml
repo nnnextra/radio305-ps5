@@ -1770,7 +1770,7 @@ jobs:
            };
            
           diff --git a/src/main.cpp b/src/main.cpp
-          index 8318b40..6f2b2f6 100644
+          index 8318b40..f447f7e 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
           @@ -180,15 +180,17 @@ int main(int argc, char** argv) {
@@ -1807,8 +1807,8 @@ jobs:
                                                           sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb}, coverPath);
                  const std::string device = soloistDeviceName();
           -      sw->setConnectHint(device.empty() ? "Pick this console in Spotify" : "In Spotify, play on \"" + device + "\"");
-          +      sw->setConnectHint(device.empty() ? "Press Square or pick this console in Spotify"
-          +                                         : "Press L3 or play on \"" + device + "\"");
+          +      sw->setConnectHint(device.empty() ? "Play on this console in Spotify"
+          +                                         : "Play on \"" + device + "\" in Spotify");
                  spotifyMeta = {&sw->spotifyMeta()};
                  filesThread = std::thread([&] { files->run(pipe, g_running); });
                }
@@ -1845,7 +1845,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..2e6c884 100644
+          index 0389891..e0d0ab0 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -12,6 +12,7 @@
@@ -2035,7 +2035,22 @@ jobs:
            }
            
            void NativeSink::setChannel(const std::string& name) {
-          @@ -412,6 +507,8 @@ void NativeSink::stepTakeover(double now) {
+          @@ -365,6 +460,14 @@ void NativeSink::onNowPlaying(const NowPlaying& np) {
+             title_ = np.title, artist_ = np.artist;
+             ++textGen_;
+           }
+          +void NativeSink::onPlaybackState(bool playing) {
+          +  if (playing_.exchange(playing) != playing) ++textGen_;
+          +}
+          +void NativeSink::onDeviceState(bool active, bool, const std::string&) {
+          +  const bool wasKnown = deviceKnown_.exchange(true);
+          +  const bool wasActive = deviceActive_.exchange(active);
+          +  if (!wasKnown || wasActive != active) ++textGen_;
+          +}
+           
+           // The station takeover, once our block is in the game: made per game session, stepped from
+           // the sink thread (it throttles its own checks; a new song goes out at once).
+          @@ -412,6 +515,8 @@ void NativeSink::stepTakeover(double now) {
                tkTextGen_ = 0, tkWhy_ = nullptr;
                wr_.reset();
                icon_.reset();
@@ -2044,7 +2059,30 @@ jobs:
                if (liveLabel_ != WheelRefresh::Mode::Off)
                  wr_ = std::make_unique<WheelRefresh>(
                      mem_, WheelRefresh::Addrs{base_ + a_.events, base_ + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
-          @@ -439,9 +536,13 @@ void NativeSink::stepTakeover(double now) {
+          @@ -426,11 +531,17 @@ void NativeSink::stepTakeover(double now) {
+               if (tkTextGen_ != textGen_ && now - pendSince_ >= 0.1) {
+                 // the trigger hint with the game's own glyphs (only when we handle the triggers)
+                 std::string hint;
+          -      if (onInput_ && hint_)
+          -        hint = !skippable_                                     ? (channels_ > 1 ? kHintInputOnly : "")
+          -               : !hintOverride_[channels_ > 1 ? 0 : 1].empty() ? hintOverride_[channels_ > 1 ? 0 : 1]
+          -               : channels_ > 1                                 ? kHintInputs
+          -                                                               : kHintSkip;
+          +      if (onInput_ && hint_) {
+          +        const std::string& ov = hintOverride_[channels_ > 1 ? 0 : 1];
+          +        if (!ov.empty()) hint = ov;
+          +        else {
+          +          if (skippable_) hint = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip";
+          +          else if (channels_ > 1) hint = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Both: Input";
+          +          if (!hint.empty()) hint += "   ";
+          +          hint += std::string("~INPUT_ENTER~ ") + (playing_.load() ? "Pause" : "Play");
+          +          hint += std::string("   ~INPUT_MELEE_ATTACK~ ") + (deviceActive_.load() ? "Disconnect" : "Connect");
+          +        }
+          +      }
+                 tk_->setText(channel_, title_, artist_, hint);
+                 tkTextGen_ = textGen_;
+                 if (wr_) wr_->request();  // the open wheel keeps its label until told to rebuild it
+          @@ -439,9 +550,13 @@ void NativeSink::stepTakeover(double now) {
              const StationTakeover::Status was = tkStatus_;
              tkStatus_ = tk_->step(now);
              if (wr_ && tk_->songLineChanged()) wr_->request();
@@ -2061,7 +2099,7 @@ jobs:
              }
              if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
              tkWhy_ = tk_->why();
-          @@ -484,7 +585,8 @@ void NativeSink::pollInput(double now) {
+          @@ -484,7 +599,8 @@ void NativeSink::pollInput(double now) {
              }
              const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), open, held);
              if (e == TriggerGesture::Event::None) return;
@@ -2071,7 +2109,7 @@ jobs:
              logf("native: wheel %s", kName[int(e)]);
              {
                std::lock_guard<std::mutex> l(inputMu_);
-          @@ -516,8 +618,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
+          @@ -516,8 +632,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
            
            void NativeSink::uninstall() {
              if (!block_) return;
@@ -2083,7 +2121,7 @@ jobs:
              if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
              tk_.reset();
              if (mem_.attached() && mem_.pid() == pid_) {
-          @@ -546,6 +651,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+          @@ -546,6 +665,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
              return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
            }
            
@@ -2130,7 +2168,7 @@ jobs:
            void NativeSink::step(double now) {
              if (!mem_.attached()) {
                block_ = 0;
-          @@ -560,6 +705,8 @@ void NativeSink::step(double now) {
+          @@ -560,6 +719,8 @@ void NativeSink::step(double now) {
                block_ = 0;
              }
              if (!block_) {
@@ -2139,7 +2177,7 @@ jobs:
                tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
                icon_.reset();
                if (now >= nextTry_) {
-          @@ -609,7 +756,8 @@ void NativeSink::step(double now) {
+          @@ -609,7 +770,8 @@ void NativeSink::step(double now) {
                }
                lastCalls_ = calls, lastTick_ = tick;
              }
@@ -2149,7 +2187,7 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -617,7 +765,7 @@ void NativeSink::step(double now) {
+          @@ -617,7 +779,7 @@ void NativeSink::step(double now) {
                  const uint32_t dt = ms.ticks - statTicks_, dh = ms.hits - statHits_, du = ms.under - statUnder_;
                  const uint32_t dsil = ms.silenced - statSil_, dsw = ms.switches - statSw_;
                  if (statTicks_ && (dsil || dsw))
@@ -2158,7 +2196,7 @@ jobs:
                  statSil_ = ms.silenced, statSw_ = ms.switches;
                  const float lim = leveler_.takeMinLimiter();
                  const int peak = leveler_.takePeak();
-          @@ -644,6 +792,14 @@ void NativeSink::step(double now) {
+          @@ -644,6 +806,14 @@ void NativeSink::step(double now) {
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
@@ -2173,7 +2211,7 @@ jobs:
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +825,17 @@ void NativeSink::step(double now) {
+          @@ -669,6 +839,17 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
@@ -2191,7 +2229,7 @@ jobs:
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
                if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
-          @@ -689,7 +856,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
+          @@ -689,7 +870,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
            void NativeSink::queueArt(const std::vector<uint8_t>& rgba) {
              {
                std::lock_guard<std::mutex> l(artMu_);
@@ -2201,7 +2239,7 @@ jobs:
              }
              artCv_.notify_one();
            }
-          @@ -707,15 +875,42 @@ void NativeSink::stepIcon(double now) {
+          @@ -707,15 +889,42 @@ void NativeSink::stepIcon(double now) {
                iconGen_ = ~0ull, iconWhy_ = nullptr;
              }
              if (iconGen_ != artGen_.load()) {
@@ -2246,7 +2284,7 @@ jobs:
            bool NativeSink::prepare(PcmPipeline& pipe) {
              pipe_ = &pipe;
              scratch_.resize(size_t(kHighWater) * 2);
-          @@ -743,26 +938,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
+          @@ -743,26 +952,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
                  }
                });
              if (takeover_ && iconOn_)
@@ -2297,7 +2335,7 @@ jobs:
                });
              thread_ = std::thread([this] {
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 2d9cdbb..308dbf7 100644
+          index 2d9cdbb..2ec7b05 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
           @@ -34,6 +34,7 @@
@@ -2323,7 +2361,7 @@ jobs:
              NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
                  : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
              const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
-          @@ -74,10 +78,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -74,24 +78,34 @@ class NativeSink final : public PcmSink, public MetadataSink {
            
              void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
              void setBoostDb(float db) { leveler_.setBoostDb(db); }
@@ -2337,7 +2375,10 @@ jobs:
              void setStationHash(uint32_t h) { hash_ = h; }
              void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
              // MetadataSink: the song shown under the channel name (takeover only).
-          @@ -86,12 +93,17 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             void onNowPlaying(const NowPlaying& np) override;
+          +  void onPlaybackState(bool playing) override;
+          +  void onDeviceState(bool active, bool loggedIn, const std::string& deviceName) override;
+             StationTakeover::Status takeoverStatus() const { return tkStatus_; }
              // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
              // (TriggerGesture). The handler runs on its own thread, never on the audio one.
              void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
@@ -2358,7 +2399,7 @@ jobs:
              // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
              // picked up within a second, shown at once in an open wheel (live label).
              static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
-          @@ -180,6 +192,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -180,6 +194,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              BlockMapper mapper_;
              std::vector<SigTable> tables_;
              bool allowUnchecked_;
@@ -2366,7 +2407,7 @@ jobs:
              SigValues sigs_;           // the chosen table
              std::string sigsOrigin_;   // its origin; empty until chosen
              bool sigsRefused_ = false; // no table fits this game: never install
-          @@ -193,6 +206,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -193,12 +208,16 @@ class NativeSink final : public PcmSink, public MetadataSink {
              uint32_t hash_ = kStationHash;
              bool takeover_ = false;
              bool songLineOn_ = false;
@@ -2376,7 +2417,14 @@ jobs:
              SongLineAddrs songLineAddrs_;
              std::unique_ptr<StationTakeover> tk_;
              std::atomic<StationTakeover::Status> tkStatus_{StationTakeover::Status::Waiting};
-          @@ -208,6 +224,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             const char* tkWhy_ = nullptr;
+             std::mutex textMu_;  // the track info, from the metadata threads
+             std::string channel_ = "Spotify", title_, artist_;
+          +  std::atomic<bool> playing_{false}, deviceActive_{false}, deviceKnown_{false};
+             std::atomic<uint64_t> textGen_{1};
+             uint64_t tkTextGen_ = 0;
+             std::atomic<int> channels_{1};
+          @@ -208,6 +227,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
              double nextPoll_ = 0;
              bool wasOpen_ = false;
              std::function<void(TriggerGesture::Event)> onInput_;
@@ -2390,7 +2438,7 @@ jobs:
              std::atomic<bool> hint_{true};
              void checkHintFile(double now);
              std::string hintOverride_[2];  // guarded by textMu_
-          @@ -215,17 +238,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -215,17 +241,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
              long long hintStamp_ = -1;
              WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
              std::unique_ptr<WheelRefresh> wr_;
@@ -2444,7 +2492,7 @@ jobs:
            };
            }  // namespace sr
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
-          index f5efbf9..2d60c25 100644
+          index f5efbf9..916634a 100644
           --- a/src/source/soloist_link.cpp
           +++ b/src/source/soloist_link.cpp
           @@ -4,6 +4,7 @@
@@ -2503,11 +2551,19 @@ jobs:
            }
            
            void SoloistLink::command(const char* name) {
-          @@ -111,6 +121,87 @@ void SoloistLink::command(const char* name) {
+          @@ -111,6 +121,96 @@ void SoloistLink::command(const char* name) {
              wsSend(fd_, 1, std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
            }
            
           +void SoloistLink::activateDevice() {
+          +  if (active_.load()) {  // Square = connect/disconnect toggle
+          +    userDeactivated_.store(true);
+          +    wantActive_.store(false);
+          +    wantPlay_.store(false);
+          +    command("deactivate");
+          +    return;
+          +  }
+          +  userDeactivated_.store(false);
           +  wantActive_.store(true);
           +  wantPlay_.store(true);  // if Spotify is paused, play once the device is active
           +  command("activate");
@@ -2534,7 +2590,7 @@ jobs:
           +       active ? deviceName_.c_str() : (loggedIn ? "" : " (signed out)"));
           +  if (!active && !loggedIn) logf("soloist: not signed in to Spotify");
           +  for (auto* m : meta_) m->onDeviceState(active, loggedIn, deviceName_);
-          +  if (active) wantActive_.store(true);
+          +  if (active) wantActive_.store(true), userDeactivated_.store(false);
           +}
           +
           +void SoloistLink::restartUnresponsive() {
@@ -2565,7 +2621,8 @@ jobs:
           +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"get_auth_state\"}");
           +          nextPingMs_ = now + 1500;
           +        }
-          +        if (loggedIn_.load() && !active_.load() && (autoConnect_ || wantActive_.load()) && now >= nextActivateMs_) {
+          +        if (loggedIn_.load() && !active_.load() && ((autoConnect_ && !userDeactivated_.load()) || wantActive_.load()) &&
+          +            now >= nextActivateMs_) {
           +          logf("soloist: device inactive: asking Spotify to activate this console");
           +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"activate\"}");
           +          nextActivateMs_ = now + 5000;
@@ -2591,7 +2648,7 @@ jobs:
            void SoloistLink::fetchCover(std::string url) {
              if (url.empty() || url == lastCover_) return;
              if (dns_.empty()) {
-          @@ -159,14 +250,19 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -159,14 +259,19 @@ void SoloistLink::handle(const std::string& text) {
              if (type == "auth_state") {
                const bool in = m.value("logged_in", false);
                setLink(in ? SourceLink::Ready : SourceLink::SignedOut);
@@ -2611,7 +2668,7 @@ jobs:
              if (st.contains("item") && st["item"].is_object()) {
                const json& item = st["item"];
                const json deco = item.contains("decorations") && item["decorations"].is_object() ? item["decorations"] : json::object();
-          @@ -200,6 +296,11 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -200,6 +305,11 @@ void SoloistLink::handle(const std::string& text) {
                if ((s == "playing" || s == "paused" || s == "idle") && s != lastStatus_) {
                  logf("soloist: status %s", s.c_str());
                  lastStatus_ = s;
@@ -2623,7 +2680,7 @@ jobs:
                  for (auto* sink : meta_) sink->onPlaybackState(s == "playing");
                  if (s == "idle" && !lastKey_.empty()) {  // nothing loaded any more: no stale song on the wheel
                    lastKey_.clear(), lastCover_.clear();  // (the next song brings its cover again)
-          @@ -272,6 +373,7 @@ void SoloistLink::run() {
+          @@ -272,6 +382,7 @@ void SoloistLink::run() {
                }
                logf("soloist: connected to %s:%u", host_.c_str(), port_);
                lastFail = 0;
@@ -2631,7 +2688,7 @@ jobs:
                setLink(SourceLink::Ready);  // (an auth_state saying otherwise follows)
                std::string msg;
                while (running_) {
-          @@ -296,6 +398,7 @@ void SoloistLink::run() {
+          @@ -296,6 +407,7 @@ void SoloistLink::run() {
                  if (h[1] & 0x80)
                    for (size_t i = 0; i < data.size(); ++i) data[i] = char(uint8_t(data[i]) ^ mk[i % 4]);
                  const uint8_t op = h[0] & 0x0f;
@@ -2639,7 +2696,7 @@ jobs:
                  if (op == 8) break;
                  if (op == 9) {
                    std::lock_guard<std::mutex> lk(wsMx_);
-          @@ -318,6 +421,12 @@ void SoloistLink::run() {
+          @@ -318,6 +430,12 @@ void SoloistLink::run() {
                  std::lock_guard<std::mutex> lk(wsMx_);
                  fd_ = -1;
                }
@@ -2653,7 +2710,7 @@ jobs:
                logf("soloist: disconnected; retrying");
                lastStatus_.clear();  // its status is asked for again on the next connection
           diff --git a/src/source/soloist_link.hpp b/src/source/soloist_link.hpp
-          index bd47ffb..0ca0939 100644
+          index bd47ffb..cbe48f1 100644
           --- a/src/source/soloist_link.hpp
           +++ b/src/source/soloist_link.hpp
           @@ -4,7 +4,10 @@
@@ -2685,7 +2742,7 @@ jobs:
            
             private:
              void run();
-          @@ -37,15 +43,25 @@ class SoloistLink final : public Controllable {
+          @@ -37,15 +43,26 @@ class SoloistLink final : public Controllable {
              void command(const char* name);
              void fetchCover(std::string url);
              void setLink(SourceLink l);  // to the sinks, on change
@@ -2706,6 +2763,7 @@ jobs:
           +  bool deviceKnown_ = false;
           +  std::atomic<bool> loggedIn_{false}, active_{false}, wantActive_{false};
           +  std::atomic<bool> statusKnown_{false}, playing_{false}, paused_{false}, wantPlay_{false};
+          +  std::atomic<bool> userDeactivated_{false};
           +  std::atomic<uint64_t> lastRxMs_{0};
           +  std::string deviceName_, lastNotifiedName_;
           +  uint64_t nextPingMs_ = 0, nextActivateMs_ = 0, nextPlayMs_ = 0, lastKillMs_ = 0;  // health thread only
@@ -2713,10 +2771,10 @@ jobs:
              SourceLink link_ = SourceLink::Ready;  // run() thread; starts at Connecting
              // Cover downloads run detached (a dead network can hold one for ~30 s, which must not hold up a
           diff --git a/src/source/station_switch.cpp b/src/source/station_switch.cpp
-          index d182005..fd5cfa0 100644
+          index d182005..6dc044f 100644
           --- a/src/source/station_switch.cpp
           +++ b/src/source/station_switch.cpp
-          @@ -90,6 +90,16 @@ void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
+          @@ -90,6 +90,19 @@ void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
              s_.link_ = link;
              if (s_.lib_.folders()[size_t(s_.cur_)].spotify) s_.showSpotify(false);
            }
@@ -2728,12 +2786,15 @@ jobs:
           +  const bool changed = !deviceKnown_ || active != deviceActive_ || loggedIn != loggedIn_ || name != deviceName_;
           +  deviceActive_ = active, loggedIn_ = loggedIn, deviceKnown_ = true;
           +  if (!name.empty()) deviceName_ = name;
-          +  if (changed && lib_.folders()[size_t(cur_)].spotify) showSpotify(false);
+          +  if (changed) {
+          +    for (auto* m : outs_) m->onDeviceState(active, loggedIn, deviceName_);
+          +    if (lib_.folders()[size_t(cur_)].spotify) showSpotify(false);
+          +  }
           +}
            void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
              std::lock_guard<std::mutex> lk(s_.mx_);
              s_.spotifyCover_ = rgba;
-          @@ -121,7 +131,9 @@ void StationSwitch::showSpotify(bool force) {
+          @@ -121,7 +134,9 @@ void StationSwitch::showSpotify(bool force) {
                  np.title = "Not signed in", np.artist = "Pair it again from the Spotify app";
                  break;
                case SourceLink::Ready:
@@ -2744,7 +2805,7 @@ jobs:
                    np = spotifyNp_, song = true;
                    if (!spotifyPlaying_) name += " (paused)";
                  } else {
-          @@ -228,6 +240,21 @@ void StationSwitch::nextFolder() {
+          @@ -228,6 +243,22 @@ void StationSwitch::nextFolder() {
              else logf("radio: L2+R2: no other channel to switch to");
            }
            
@@ -2760,13 +2821,14 @@ jobs:
           +  } else {
           +    userPaused_ = !userPaused_;
           +    files_.setPaused(userPaused_);
+          +    for (auto* m : outs_) m->onPlaybackState(!userPaused_);
           +  }
           +}
           +
            void StationSwitch::next() {
              std::lock_guard<std::mutex> lk(mx_);
              if (lib_.folders()[size_t(cur_)].spotify) {
-          @@ -254,4 +281,24 @@ void StationSwitch::setPaused(bool p) {
+          @@ -254,4 +285,24 @@ void StationSwitch::setPaused(bool p) {
              }
            }
            
@@ -2792,7 +2854,7 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/source/station_switch.hpp b/src/source/station_switch.hpp
-          index 92c1a6f..dfb014f 100644
+          index 92c1a6f..69e37f7 100644
           --- a/src/source/station_switch.hpp
           +++ b/src/source/station_switch.hpp
           @@ -73,6 +73,10 @@ class StationSwitch final : public Controllable {
@@ -2836,7 +2898,7 @@ jobs:
           -  std::string connectHint_ = "Pick this console in Spotify";
           +  bool deviceActive_ = true, loggedIn_ = true, deviceKnown_ = false;  // Spotify Connect device state (Soloist)
           +  std::string deviceName_;
-          +  std::string connectHint_ = "Press Square or pick this console in Spotify";
+          +  std::string connectHint_ = "Play on this console in Spotify";
              std::string shownName_, shownText_;    // what showSpotify last sent (sent again only on a change)
              int shownPic_ = 0;                     // 0 none yet, 1 the idle picture, 2 album art
            
