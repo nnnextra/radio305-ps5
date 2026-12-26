@@ -47,10 +47,25 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/ppsa01547-full.patch" <<'RADIO_FULL_PATCH'
           diff --git a/CMakeLists.txt b/CMakeLists.txt
-          index c538965..e35c080 100644
+          index c538965..2dd4b96 100644
           --- a/CMakeLists.txt
           +++ b/CMakeLists.txt
-          @@ -75,6 +75,8 @@ add_executable(radio305-core
+          @@ -55,6 +55,7 @@ add_executable(radio305-core
+             src/source/embedded_art.cpp
+             src/art/cover_art.cpp
+             src/art/bc7.cpp
+          +  src/art/bc1.cpp
+             src/art/no_artwork.cpp
+             src/art/online_cover.cpp
+             src/audio/pcm_pipeline.cpp
+          @@ -69,12 +70,15 @@ add_executable(radio305-core
+             src/game/text_store.cpp
+             src/game/track_info.cpp
+             src/game/song_line.cpp
+          +  src/game/song_hider.cpp
+             src/game/station_takeover.cpp
+             src/game/wheel_refresh.cpp
+             src/game/station_icon.cpp
            )
            target_include_directories(radio305-core PRIVATE src)
            target_compile_definitions(radio305-core PRIVATE SR_VERSION="${SR_VERSION}")
@@ -59,6 +74,260 @@ jobs:
            find_package(Threads REQUIRED)
            target_link_libraries(radio305-core PRIVATE Threads::Threads)
            
+          @@ -128,8 +132,8 @@ set_tests_properties(net_source PROPERTIES TIMEOUT 30)
+           
+           add_executable(native_sink_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
+             src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
+          -  src/game/track_info.cpp src/game/song_line.cpp
+          -  src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+          +  src/game/track_info.cpp src/game/song_line.cpp src/game/song_hider.cpp
+          +  src/game/station_icon.cpp src/art/bc7.cpp src/art/bc1.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+             src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
+           target_include_directories(native_sink_test PRIVATE src)
+           target_link_libraries(native_sink_test PRIVATE Threads::Threads)
+          @@ -138,8 +142,8 @@ add_test(NAME native_sink COMMAND native_sink_test)
+           # The same with the game at an address that a console with a random one gave it.
+           add_executable(native_sink_moved_test tests/native_sink_test.cpp src/config.cpp src/sink/native_sink.cpp src/game/sig_values.cpp ${SR_BUILTIN_SIGS_SRC} src/game/block_mapper.cpp
+             src/game/station_takeover.cpp src/game/no_track.cpp src/game/text_store.cpp src/game/wheel_refresh.cpp
+          -  src/game/track_info.cpp src/game/song_line.cpp
+          -  src/game/station_icon.cpp src/art/bc7.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+          +  src/game/track_info.cpp src/game/song_line.cpp src/game/song_hider.cpp
+          +  src/game/station_icon.cpp src/art/bc7.cpp src/art/bc1.cpp src/art/cover_art.cpp src/art/no_artwork.cpp
+             src/audio/pcm_pipeline.cpp src/platform/platform.cpp)
+           target_include_directories(native_sink_moved_test PRIVATE src)
+           target_link_libraries(native_sink_moved_test PRIVATE Threads::Threads)
+          @@ -164,6 +168,11 @@ add_executable(wheel_refresh_test tests/wheel_refresh_test.cpp src/game/wheel_re
+           target_include_directories(wheel_refresh_test PRIVATE src)
+           add_test(NAME wheel_refresh COMMAND wheel_refresh_test)
+           
+          +add_executable(song_hider_test tests/song_hider_test.cpp src/game/song_hider.cpp src/game/track_info.cpp
+          +  src/platform/platform.cpp)
+          +target_include_directories(song_hider_test PRIVATE src)
+          +add_test(NAME song_hider COMMAND song_hider_test)
+          +
+           add_executable(station_icon_test tests/station_icon_test.cpp src/game/station_icon.cpp src/platform/platform.cpp)
+           target_include_directories(station_icon_test PRIVATE src)
+           add_test(NAME station_icon COMMAND station_icon_test)
+          @@ -193,7 +202,7 @@ add_executable(trigger_gesture_test tests/trigger_gesture_test.cpp)
+           target_include_directories(trigger_gesture_test PRIVATE src)
+           add_test(NAME trigger_gesture COMMAND trigger_gesture_test)
+           
+          -add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/cover_art.cpp src/platform/platform.cpp)
+          +add_executable(bc7_test tests/bc7_test.cpp src/art/bc7.cpp src/art/bc1.cpp src/art/cover_art.cpp src/platform/platform.cpp)
+           target_include_directories(bc7_test PRIVATE src)
+           add_test(NAME bc7 COMMAND bc7_test ${CMAKE_SOURCE_DIR}/tests/assets/cover_src.jpg)
+           
+          diff --git a/src/art/bc1.cpp b/src/art/bc1.cpp
+          new file mode 100644
+          index 0000000..38d7aa3
+          --- /dev/null
+          +++ b/src/art/bc1.cpp
+          @@ -0,0 +1,172 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Copyright (C) 2026 ZackBeal
+          +#include "bc1.hpp"
+          +
+          +#include <algorithm>
+          +#include <cmath>
+          +#include <cstring>
+          +
+          +namespace sr::bc1 {
+          +namespace {
+          +
+          +inline int to5(int c) { return std::clamp(c, 0, 255) * 31 / 255; }
+          +inline int to6(int c) { return std::clamp(c, 0, 255) * 63 / 255; }
+          +inline uint16_t to565(int r, int g, int b) {
+          +  return uint16_t((to5(r) << 11) | (to6(g) << 5) | to5(b));
+          +}
+          +inline void from565(uint16_t c, int rgb[3]) {
+          +  const int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+          +  rgb[0] = (r5 << 3) | (r5 >> 2);
+          +  rgb[1] = (g6 << 2) | (g6 >> 4);
+          +  rgb[2] = (b5 << 3) | (b5 >> 2);
+          +}
+          +
+          +inline int swizzleUnit(int ux, int uy) {
+          +  return (uy & 1) | (((uy >> 1) & 1) << 1) | ((ux & 1) << 2) | (((ux >> 1) & 1) << 3) |
+          +         (((uy >> 2) & 1) << 4) | (((ux >> 2) & 1) << 5) | (((uy >> 3) & 1) << 6) |
+          +         (((ux >> 3) & 1) << 7);
+          +}
+          +
+          +void buildPalette(uint16_t c0, uint16_t c1, int pal[4][3]) {
+          +  from565(c0, pal[0]);
+          +  from565(c1, pal[1]);
+          +  for (int k = 2; k < 4; ++k) {
+          +    const int w = k == 2 ? 1 : 2;  // 1/3 or 2/3 of c0
+          +    for (int ch = 0; ch < 3; ++ch) pal[k][ch] = (pal[0][ch] * (3 - w) + pal[1][ch] * w + 1) / 3;
+          +  }
+          +}
+          +
+          +long long fitBlock(const uint8_t px[64], uint16_t c0, uint16_t c1, uint8_t idx[16]) {
+          +  if (c0 < c1) std::swap(c0, c1);
+          +  int pal[4][3];
+          +  if (c0 == c1) {
+          +    from565(c0, pal[0]);
+          +    long long err = 0;
+          +    for (int p = 0; p < 16; ++p) {
+          +      idx[p] = 0;
+          +      for (int ch = 0; ch < 3; ++ch) {
+          +        const int d = int(px[p * 4 + ch]) - pal[0][ch];
+          +        err += d * d;
+          +      }
+          +    }
+          +    return err;
+          +  }
+          +  buildPalette(c0, c1, pal);
+          +  long long err = 0;
+          +  for (int p = 0; p < 16; ++p) {
+          +    long long best = -1;
+          +    int bi = 0;
+          +    for (int i = 0; i < 4; ++i) {
+          +      long long e = 0;
+          +      for (int ch = 0; ch < 3; ++ch) {
+          +        const int d = int(px[p * 4 + ch]) - pal[i][ch];
+          +        e += d * d;
+          +      }
+          +      if (best < 0 || e < best) best = e, bi = i;
+          +    }
+          +    idx[p] = uint8_t(bi);
+          +    err += best;
+          +  }
+          +  return err;
+          +}
+          +
+          +}  // namespace
+          +
+          +size_t blockOffset(int bx, int by, int cols) {
+          +  const int tile = (by / 16) * cols + bx / 32;
+          +  const int ux = (bx % 32) / 2, uy = by % 16;
+          +  return size_t(tile) * 4096 + size_t(swizzleUnit(ux, uy)) * 16 + size_t(bx & 1) * 8;
+          +}
+          +
+          +void encodeBlock(const uint8_t px[64], uint8_t out[8]) {
+          +  // Principal axis of the 16 RGB points; endpoints at the extreme projections.
+          +  double mean[3] = {};
+          +  for (int p = 0; p < 16; ++p)
+          +    for (int c = 0; c < 3; ++c) mean[c] += double(px[p * 4 + c]) / 16.0;
+          +  double cov[3][3] = {};
+          +  for (int p = 0; p < 16; ++p)
+          +    for (int i = 0; i < 3; ++i)
+          +      for (int j = 0; j < 3; ++j) cov[i][j] += (px[p * 4 + i] - mean[i]) * (px[p * 4 + j] - mean[j]);
+          +  double axis[3] = {1, 1, 1};
+          +  for (int it = 0; it < 8; ++it) {
+          +    double n[3] = {};
+          +    for (int i = 0; i < 3; ++i)
+          +      for (int j = 0; j < 3; ++j) n[i] += cov[i][j] * axis[j];
+          +    const double len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+          +    if (len < 1e-9) break;
+          +    for (int i = 0; i < 3; ++i) axis[i] = n[i] / len;
+          +  }
+          +  double lo = 1e9, hi = -1e9;
+          +  for (int p = 0; p < 16; ++p) {
+          +    double t = 0;
+          +    for (int c = 0; c < 3; ++c) t += (px[p * 4 + c] - mean[c]) * axis[c];
+          +    lo = std::min(lo, t), hi = std::max(hi, t);
+          +  }
+          +  int f0[3], f1[3];
+          +  for (int c = 0; c < 3; ++c) {
+          +    f0[c] = int(std::lround(mean[c] + lo * axis[c]));
+          +    f1[c] = int(std::lround(mean[c] + hi * axis[c]));
+          +  }
+          +  uint16_t base0 = to565(f0[0], f0[1], f0[2]), base1 = to565(f1[0], f1[1], f1[2]);
+          +  uint16_t best0 = base0, best1 = base1;
+          +  uint8_t bestIdx[16] = {};
+          +  long long bestErr = fitBlock(px, base0, base1, bestIdx);
+          +  // Small local search around the quantized endpoints (each 565 channel +-1) written as
+          +  // independent RGB channel nudges around the endpoints' 8-bit colors.
+          +  int c0[3], c1[3];
+          +  from565(base0, c0), from565(base1, c1);
+          +  const int deltas[3][3] = {{0, 0, 0}, {8, 0, 0}, {0, 8, 0}};
+          +  for (int iter = 0; iter < 2; ++iter) {
+          +    bool improved = false;
+          +    for (int end = 0; end < 2; ++end) {
+          +      for (int ch = 0; ch < 3; ++ch) {
+          +        for (int dir : {-8, 8}) {
+          +          int a[3], b[3];
+          +          std::memcpy(a, c0, sizeof a), std::memcpy(b, c1, sizeof b);
+          +          int* e = end == 0 ? a : b;
+          +          e[ch] = std::clamp(e[ch] + dir, 0, 255);
+          +          const uint16_t q0 = to565(a[0], a[1], a[2]), q1 = to565(b[0], b[1], b[2]);
+          +          uint8_t idx[16];
+          +          const long long err = fitBlock(px, q0, q1, idx);
+          +          if (err < bestErr) {
+          +            bestErr = err;
+          +            best0 = q0, best1 = q1;
+          +            std::memcpy(bestIdx, idx, 16);
+          +            std::memcpy(c0, a, sizeof a), std::memcpy(c1, b, sizeof b);
+          +            improved = true;
+          +          }
+          +        }
+          +      }
+          +    }
+          +    if (!improved) break;
+          +  }
+          +  (void)deltas;
+          +  // fitBlock already normalises its palette to c0 >= c1, so its indices stay valid when the
+          +  // two quantized endpoints are written in the order BC1's 4-colour mode requires.
+          +  uint16_t q0 = best0, q1 = best1;
+          +  if (q0 < q1) std::swap(q0, q1);
+          +  uint32_t bits = 0;
+          +  for (int p = 0; p < 16; ++p) bits |= uint32_t(bestIdx[p]) << (2 * p);
+          +  out[0] = uint8_t(q0 & 0xFF), out[1] = uint8_t(q0 >> 8);
+          +  out[2] = uint8_t(q1 & 0xFF), out[3] = uint8_t(q1 >> 8);
+          +  out[4] = uint8_t(bits & 0xFF), out[5] = uint8_t((bits >> 8) & 0xFF);
+          +  out[6] = uint8_t((bits >> 16) & 0xFF), out[7] = uint8_t((bits >> 24) & 0xFF);
+          +}
+          +
+          +std::vector<uint8_t> encodeImage(const uint8_t* rgba, int w, int h) {
+          +  if (!rgba || w < 128 || h < 64 || w % 128 || h % 64 || w > 512 || h > 512) return {};
+          +  const size_t pixels = size_t(w) * size_t(h);
+          +  if (pixels > 65536) return {};
+          +  std::vector<uint8_t> out(pixels / 2);
+          +  const int cols = w / 128;
+          +  uint8_t px[64];
+          +  for (int by = 0; by < h / 4; ++by)
+          +    for (int bx = 0; bx < w / 4; ++bx) {
+          +      for (int y = 0; y < 4; ++y)
+          +        std::memcpy(px + y * 16, rgba + (size_t(by * 4 + y) * size_t(w) + size_t(bx * 4)) * 4, 16);
+          +      encodeBlock(px, &out[blockOffset(bx, by, cols)]);
+          +    }
+          +  return out;
+          +}
+          +
+          +}  // namespace sr::bc1
+          diff --git a/src/art/bc1.hpp b/src/art/bc1.hpp
+          new file mode 100644
+          index 0000000..e51f707
+          --- /dev/null
+          +++ b/src/art/bc1.hpp
+          @@ -0,0 +1,27 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Copyright (C) 2026 ZackBeal
+          +#pragma once
+          +// BC1 (DXT1) for the game's 256x256 streamed radio icons that use 4 bpp instead of BC7.
+          +//
+          +// The V-Rock icon is 256x256 BC1 = 32 KB, stored in 8 tiles of 4 KB (each tile 128x64 px =
+          +// 32x16 BC1 blocks). The same 16-byte-unit swizzle as the BC7 icon layout applies to 16x16
+          +// units inside each 4 KB tile: unit index bits (low to high) = y0 y1 x0 x1 y2 x2 y3 x3; each
+          +// unit holds two horizontally adjacent BC1 blocks (8 + 8 bytes), left then right. Tiles are
+          +// placed row by row (width / 128 columns, height / 64 rows).
+          +#include <cstddef>
+          +#include <cstdint>
+          +#include <vector>
+          +
+          +namespace sr::bc1 {
+          +
+          +// Byte offset of BC1 block (bx, by) (0..w/4-1, 0..h/4-1) in the tiled layout; cols = tile cols.
+          +size_t blockOffset(int bx, int by, int cols);
+          +
+          +// w x h RGBA (row by row; w multiple of 128, h multiple of 64, w*h <= 65536 pixels) -> w*h/2
+          +// bytes in the game's BC1 tiled layout. Empty vector for unsupported dimensions.
+          +std::vector<uint8_t> encodeImage(const uint8_t* rgba, int w, int h);
+          +
+          +// Encode one 4x4 RGBA block (row by row) to an 8-byte BC1 block (opaque, 4-colour mode).
+          +void encodeBlock(const uint8_t px[64], uint8_t out[8]);
+          +
+          +}  // namespace sr::bc1
           diff --git a/src/art/bc7.cpp b/src/art/bc7.cpp
           index 656732e..563684a 100644
           --- a/src/art/bc7.cpp
@@ -334,7 +603,7 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/config.cpp b/src/config.cpp
-          index 81b2f54..fbd6164 100644
+          index 81b2f54..7d9b15d 100644
           --- a/src/config.cpp
           +++ b/src/config.cpp
           @@ -29,6 +29,7 @@ bool Config::set(const std::string& key, const std::string& v) {
@@ -345,7 +614,15 @@ jobs:
              else if (key == "net_port") netPort = std::atoi(v.c_str());
              else if (key == "net_bind") netBind = v;
              else if (key == "soloist_ws") soloistWs = v;
-          @@ -101,6 +102,7 @@ void Config::clamp() {
+          @@ -43,6 +44,7 @@ bool Config::set(const std::string& key, const std::string& v) {
+             else if (key == "cover_source") coverSource = v == "musicbrainz" ? v : "deezer";
+             else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
+             else if (key == "song_line") songLine = v == "1";
+          +  else if (key == "hide_song") hideSong = v != "0";
+             else if (key == "radio_station") {
+               if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
+               else if (v == "vault") radioStation = 0x914C61B6u;
+          @@ -101,6 +103,7 @@ void Config::clamp() {
              };
              fit(volume, 0, 100, "volume");
              fit(boostDb, -24.0f, 18.0f, "boost_db");
@@ -354,7 +631,7 @@ jobs:
              fit(netPort, 1, 65535, "net_port");
              in_addr addr{};
           diff --git a/src/config.hpp b/src/config.hpp
-          index 1f7d29f..60970eb 100644
+          index 1f7d29f..3b9e1fc 100644
           --- a/src/config.hpp
           +++ b/src/config.hpp
           @@ -31,6 +31,7 @@
@@ -365,7 +642,16 @@ jobs:
            //   music_boost_db=0          the same for your music files
            //
            // The wheel
-          @@ -63,6 +64,7 @@ struct Config {
+          @@ -40,6 +41,8 @@
+           //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
+           //   song_line=0               1 = use the game's song line when the station has a title text
+           //                             (experimental: v1 shows only the first song; leave it at 0)
+          +//   hide_song=1               1 = hide the game's own song/artist line on our station (data-only:
+          +//                             zeroes the station stream's text marker ids; no code touched)
+           //
+           // Album art and network
+           //   dns=192.0.2.1             DNS server for cover downloads (the payload has no resolver of its
+          @@ -63,6 +66,7 @@ struct Config {
              std::string cover;  // optional JPEG/PNG for the wheel icon (tone/wav sources)
              int volume = 100;
              float boostDb = 6.0f;  // make-up gain before the game, with a peak limiter
@@ -373,6 +659,14 @@ jobs:
              int netPort = 9204;  // source=net listen port
              std::string netBind = "127.0.0.1";
              std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
+          @@ -76,6 +80,7 @@ struct Config {
+             std::string coverSource = "deezer";   // cover_source=deezer|musicbrainz
+             int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
+             bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
+          +  bool hideSong = true;                 // hide_song=0|1: data-only hiding of the station's own song line
+             uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
+             std::string radioDir = "/data/radio305/music";
+             std::string spotifyFolder = "Spotify";
           diff --git a/src/game/block_mapper.cpp b/src/game/block_mapper.cpp
           index 13b2e88..64d7ffe 100644
           --- a/src/game/block_mapper.cpp
@@ -797,8 +1091,191 @@ jobs:
            };
            
            }  // namespace
+          diff --git a/src/game/song_hider.cpp b/src/game/song_hider.cpp
+          new file mode 100644
+          index 0000000..c6c2a85
+          --- /dev/null
+          +++ b/src/game/song_hider.cpp
+          @@ -0,0 +1,124 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Copyright (C) 2026 ZackBeal
+          +#include "song_hider.hpp"
+          +
+          +#include <cstring>
+          +
+          +#include "../platform/platform.hpp"
+          +
+          +namespace sr {
+          +
+          +bool SongHider::readTable(uint64_t station, uint64_t& stream, uint64_t& array, uint32_t& count) {
+          +  // Select the station's current music stream exactly as the game's station_current_track does
+          +  // (read-only emulation; NoSong is a valid result when we already hid the marker).
+          +  const TrackInfo info = readTrackInfo(mem_, a_, station, 16, kMaxMarkers);
+          +  if (!info.stream ||
+          +      (info.status != TrackInfo::Status::Song && info.status != TrackInfo::Status::NoSong))
+          +    return false;
+          +  stream = info.stream;
+          +  uint32_t n = 0;
+          +  uint64_t ptr = 0;
+          +  if (!mem_.read(stream + a_.markerCount, &n, 4) || !n || n > kMaxMarkers ||
+          +      !mem_.read(stream + a_.markers, &ptr, 8) || !ptr)
+          +    return false;
+          +  // Re-check the selected stream right after reading the table: a song change can swap it.
+          +  const TrackInfo again = readTrackInfo(mem_, a_, station, 16, kMaxMarkers);
+          +  if (again.stream != stream) return false;
+          +  array = ptr;
+          +  count = n;
+          +  return true;
+          +}
+          +
+          +void SongHider::restoreSaved() {
+          +  if (!saved_.active) return;
+          +  uint64_t stream = 0, array = 0;
+          +  uint32_t count = 0;
+          +  bool restored = false;
+          +  if (readTable(saved_.station, stream, array, count) && stream == saved_.stream && array == saved_.array &&
+          +      count == saved_.count) {
+          +    for (uint32_t i = 0; i < count; ++i) {
+          +      if (saved_.ids[i] <= 1) continue;
+          +      int32_t cur = 0;
+          +      if (!mem_.read(array + uint64_t(i) * 8 + 4, &cur, 4)) break;
+          +      if (cur == 0) {
+          +        if (!mem_.write(array + uint64_t(i) * 8 + 4, &saved_.ids[i], 4)) break;
+          +        restored = true;
+          +      }
+          +    }
+          +  }
+          +  if (restored) logf("hide-song: marker id(s) restored on stream %#llx", (unsigned long long)saved_.stream);
+          +  saved_ = {};
+          +}
+          +
+          +void SongHider::restore() {
+          +  restoreSaved();
+          +  nextPoll_ = 0;
+          +}
+          +
+          +void SongHider::step(double now, uint64_t station, bool tuned, bool wheelOpen) {
+          +  if (!a_.vtable) return;
+          +  if (!tuned || !station || !mem_.attached()) {
+          +    restoreSaved();
+          +    return;
+          +  }
+          +  if (now < nextPoll_) return;
+          +  nextPoll_ = now + (wheelOpen ? 0.05 : 0.15);
+          +
+          +  uint64_t stream = 0, array = 0;
+          +  uint32_t count = 0;
+          +  if (!readTable(station, stream, array, count)) return;
+          +  if (saved_.active && (saved_.stream != stream || saved_.array != array || saved_.count != count)) {
+          +    // The game replaced/reused the old stream at a song change: never write the old object.
+          +    saved_ = {};
+          +  }
+          +
+          +  int32_t ids[kMaxMarkers] = {};
+          +  bool anySong = false;
+          +  for (uint32_t i = 0; i < count; ++i) {
+          +    if (!mem_.read(array + uint64_t(i) * 8 + 4, &ids[i], 4)) return;
+          +    if (ids[i] > 1) anySong = true;
+          +  }
+          +  if (!anySong) return;  // already NoSong (or no song segment)
+          +
+          +  if (!saved_.active) {
+          +    saved_.active = true;
+          +    saved_.station = station;
+          +    saved_.stream = stream;
+          +    saved_.array = array;
+          +    saved_.count = count;
+          +    std::memcpy(saved_.ids, ids, sizeof(int32_t) * count);
+          +  } else {
+          +    // Keep the earliest known original id if a row appeared/reappeared.
+          +    for (uint32_t i = 0; i < count; ++i)
+          +      if (saved_.ids[i] <= 1 && ids[i] > 1) saved_.ids[i] = ids[i];
+          +  }
+          +
+          +  // Last check before writing: the station must still select this exact stream.
+          +  if (readTrackInfo(mem_, a_, station, 16, kMaxMarkers).stream != stream) return;
+          +  const int32_t zero = 0;
+          +  int changed = 0;
+          +  for (uint32_t i = 0; i < count; ++i) {
+          +    if (ids[i] <= 1) continue;
+          +    if (!mem_.write(array + uint64_t(i) * 8 + 4, &zero, 4)) {
+          +      // Put back every original id we had (only on rows we know were song markers).
+          +      for (uint32_t j = 0; j < count; ++j)
+          +        if (ids[j] > 1 && saved_.ids[j] > 1) mem_.write(array + uint64_t(j) * 8 + 4, &saved_.ids[j], 4);
+          +      logf("hide-song: marker write failed on stream %#llx", (unsigned long long)stream);
+          +      saved_ = {};
+          +      return;
+          +    }
+          +    ++changed;
+          +  }
+          +  if (changed) {
+          +    int32_t first = ids[0];
+          +    for (uint32_t i = 0; i < count; ++i)
+          +      if (ids[i] > 1) {
+          +        first = ids[i];
+          +        break;
+          +      }
+          +    logf("hide-song: hid %d marker id(s) (e.g. %d -> 0, NoSong) on stream %#llx", changed, first,
+          +         (unsigned long long)stream);
+          +  }
+          +}
+          +
+          +}  // namespace sr
+          diff --git a/src/game/song_hider.hpp b/src/game/song_hider.hpp
+          new file mode 100644
+          index 0000000..2cf5363
+          --- /dev/null
+          +++ b/src/game/song_hider.hpp
+          @@ -0,0 +1,47 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Copyright (C) 2026 ZackBeal
+          +#pragma once
+          +// Hide the game's own now-playing (song/artist) line for our station WITHOUT touching code.
+          +//
+          +// The wheel's bottom song line comes from the station's current music stream: the game reads the
+          +// stream's last marker whose start <= playback time, and hashes "<marker id>s" / "<marker id>a"
+          +// to look up the title and artist texts. Marker ids 0 and 1 are the game's own "no song" markers
+          +// (NoSong), for which the natives return no hashes and the line stays empty.
+          +//
+          +// While our station is tuned, SongHider reads the stream's marker table (plain heap data) and
+          +// rewrites each song marker's id to 0; when the stream changes (new song), we tune away, or the
+          +// payload stops, the original ids are put back if that same stream object is still there. Only
+          +// heap data is written (same kind of write as the station name text); no game code is touched.
+          +#include <cstdint>
+          +
+          +#include "game_memory.hpp"
+          +#include "track_info.hpp"
+          +
+          +namespace sr {
+          +
+          +class SongHider {
+          + public:
+          +  SongHider(GameMemory& mem, const TrackInfoAddrs& track) : mem_(mem), a_(track) {}
+          +  // call every sink loop; polls only while tuned (faster with the wheel open)
+          +  void step(double now, uint64_t station, bool tuned, bool wheelOpen);
+          +  void restore();
+          +  bool active() const { return saved_.active; }
+          +  uint64_t hiddenStream() const { return saved_.active ? saved_.stream : 0; }
+          +
+          + private:
+          +  static constexpr uint32_t kMaxMarkers = 16;
+          +  struct Saved {
+          +    bool active = false;
+          +    uint64_t station = 0, stream = 0, array = 0;
+          +    uint32_t count = 0;
+          +    int32_t ids[kMaxMarkers] = {};
+          +  };
+          +  bool readTable(uint64_t station, uint64_t& stream, uint64_t& array, uint32_t& count);
+          +  void restoreSaved();
+          +  GameMemory& mem_;
+          +  TrackInfoAddrs a_;
+          +  Saved saved_;
+          +  double nextPoll_ = 0;
+          +};
+          +
+          +}  // namespace sr
           diff --git a/src/game/station_icon.cpp b/src/game/station_icon.cpp
-          index ecb17d0..9802abb 100644
+          index ecb17d0..5238ef5 100644
           --- a/src/game/station_icon.cpp
           +++ b/src/game/station_icon.cpp
           @@ -18,7 +18,7 @@ constexpr double kFast = 0.1, kSlow = 1.0;
@@ -810,7 +1287,7 @@ jobs:
              std::lock_guard<std::mutex> l(mu_);
              want_ = std::move(bc7);
              ++wantGen_;
-          @@ -98,12 +98,63 @@ bool StationIcon::resident(Res& r) {
+          @@ -98,12 +98,82 @@ bool StationIcon::resident(Res& r) {
              r.slot = slots + (uint64_t(idx) << 4);
              if (!m_.read(r.slot, &sl, sizeof sl) || !sl.tex || !sl.use0 || !sl.use2) return wait("the icon isn't streamed in"), false;
              if (!m_.read(sl.tex, &t, sizeof t)) return false;
@@ -819,22 +1296,42 @@ jobs:
           -  r.tex = sl.tex, r.px = t.px;
           +  uint16_t wh[2] = {};
           +  uint64_t p60 = 0, grc = 0;
-          +  bool dimsOk = false;
-          +  if (m_.read(sl.tex + 0x60, &p60, 8) && p60 && m_.read(p60, &grc, 8) && grc && m_.read(grc + 0x38, wh, 4) &&
-          +      wh[0] >= 64 && wh[1] >= 64 && !(wh[0] % 64) && !(wh[1] % 64) && wh[0] <= 512 && wh[1] <= 512 &&
-          +      uint32_t(wh[0]) * uint32_t(wh[1]) == t.bytes && uint32_t(wh[0] / 64) * uint32_t(wh[1] / 64) == t.tiles)
-          +    dimsOk = true;
-          +  // Known square 256x256 layout (16 tiles) even if the grcTexture pointer is not filled yet.
-          +  if (!dimsOk && t.tiles == 16 && t.bytes == 0x10000) wh[0] = wh[1] = 256, dimsOk = true;
+          +  auto plausible = [](uint16_t w, uint16_t h) {
+          +    return w >= 64 && h >= 64 && !(w % 64) && !(h % 64) && w <= 512 && h <= 512;
+          +  };
+          +  // Streamed icon texture record: +0x38 u16 width,height (V-Rock observed 256x256). Older UI
+          +  // textures had them through +0x60 -> grcTexture -> +0x38; try that if the record fields fail.
+          +  if (m_.read(sl.tex + 0x38, wh, 4) && plausible(wh[0], wh[1])) {
+          +    // plausible; validated against tiles/bytes/format below
+          +  } else if (m_.read(sl.tex + 0x60, &p60, 8) && p60 && m_.read(p60, &grc, 8) && grc &&
+          +             m_.read(grc + 0x38, wh, 4) && plausible(wh[0], wh[1])) {
+          +    // from grcTexture
+          +  } else {
+          +    wh[0] = wh[1] = 0;
+          +  }
+          +  if (t.vt == a_.texVtable && t.tileSize == kTile && t.tiles && t.bytes == uint32_t(t.tiles) * kTile && t.px) {
+          +    // Known square 256x256 BC7 layout (16 tiles) even if dimensions are not readable.
+          +    if (!wh[0] && t.tiles == 16 && t.bytes == 0x10000) wh[0] = wh[1] = 256;
+          +  }
+          +  StationIcon::Format fmt = StationIcon::Format::Unknown;
+          +  uint16_t cols = 0, rows = 0;
+          +  if (plausible(wh[0], wh[1])) {
+          +    const uint64_t pixels = uint64_t(wh[0]) * wh[1];
+          +    if (pixels == t.bytes && (wh[0] / 64) * (wh[1] / 64) == t.tiles) {
+          +      fmt = StationIcon::Format::Bc7;
+          +      cols = uint16_t(wh[0] / 64), rows = uint16_t(wh[1] / 64);  // tiles are 64x64 px
+          +    } else if (pixels == uint64_t(t.bytes) * 2 && wh[0] % 128 == 0 && (wh[0] / 128) * (wh[1] / 64) == t.tiles) {
+          +      fmt = StationIcon::Format::Bc1;
+          +      cols = uint16_t(wh[0] / 128), rows = uint16_t(wh[1] / 64);  // tiles are 128x64 px
+          +    }
+          +  }
           +  if (t.vt != a_.texVtable || t.tileSize != kTile || !t.tiles || !t.bytes || t.bytes != uint32_t(t.tiles) * kTile ||
-          +      !t.px || !dimsOk) {
+          +      !t.px || fmt == StationIcon::Format::Unknown) {
           +    if (!layoutLogged_) {
           +      layoutLogged_ = true;
           +      logf("icon: texture layout vt=%#llx (want %#llx) tileSize=%#x tiles=%u bytes=%#x px=%#llx grc=%#llx dims=%ux%u",
           +           (unsigned long long)t.vt, (unsigned long long)a_.texVtable, unsigned(t.tileSize), unsigned(t.tiles),
           +           unsigned(t.bytes), (unsigned long long)t.px, (unsigned long long)grc, unsigned(wh[0]), unsigned(wh[1]));
-          +      logf("icon: texture dims chain tex+0x60=%#llx -> grc=%#llx, want %ux%u for %u tiles", (unsigned long long)p60,
-          +           (unsigned long long)grc, unsigned(wh[0]), unsigned(wh[1]), unsigned(t.tiles));
           +    }
           +    if (!smallDumped_ && origPath_.rfind("/data/", 0) == 0 && t.vt == a_.texVtable && t.tileSize == kTile && t.tiles &&
           +        t.tiles <= 16 && t.bytes == uint32_t(t.tiles) * kTile && t.px) {
@@ -857,19 +1354,18 @@ jobs:
           +          const size_t wr = std::fwrite(px.data(), 1, px.size(), f);
           +          std::fclose(f);
           +          logf("icon: saved %zu of %u pixel bytes to /data/radio305/icon-small.bin", wr, unsigned(t.bytes));
-          +        } else {
-          +          logf("icon: couldn't open /data/radio305/icon-small.bin for the pixels");
           +        }
           +      }
           +    }
           +    return wait("the icon isn't a 64x64-tiled streamed icon (left alone)"), false;
           +  }
-          +  if (layout_.w != wh[0] || layout_.h != wh[1] || layout_.bytes != t.bytes) {
-          +    layout_.w = wh[0], layout_.h = wh[1], layout_.cols = uint16_t(wh[0] / 64), layout_.rows = uint16_t(wh[1] / 64);
-          +    layout_.tiles = t.tiles, layout_.bytes = t.bytes;
+          +  if (layout_.w != wh[0] || layout_.h != wh[1] || layout_.bytes != t.bytes || layout_.fmt != fmt) {
+          +    layout_.w = wh[0], layout_.h = wh[1], layout_.cols = cols, layout_.rows = rows;
+          +    layout_.tiles = t.tiles, layout_.bytes = t.bytes, layout_.fmt = fmt;
           +    layoutLogged_ = false;
-          +    logf("icon: streamed texture %ux%u BC7 (%u tiles of 64x64, %u bytes, %ux%u tile grid)", unsigned(layout_.w),
-          +         unsigned(layout_.h), unsigned(layout_.tiles), unsigned(layout_.bytes), unsigned(layout_.cols), unsigned(layout_.rows));
+          +    logf("icon: streamed texture %ux%u %s (%u tiles of 4 KB, %u bytes, %ux%u tile grid)", unsigned(layout_.w),
+          +         unsigned(layout_.h), fmt == StationIcon::Format::Bc1 ? "BC1" : "BC7", unsigned(layout_.tiles),
+          +         unsigned(layout_.bytes), unsigned(cols), unsigned(rows));
           +  }
           +  r.tex = sl.tex, r.px = t.px, r.w = wh[0], r.h = wh[1], r.bytes = t.bytes;
              return true;
@@ -878,7 +1374,7 @@ jobs:
            namespace {
            struct OrigHeader {
              char magic[4];
-          @@ -120,9 +171,14 @@ bool StationIcon::loadOrig() {
+          @@ -120,9 +190,14 @@ bool StationIcon::loadOrig() {
              FILE* f = origPath_.empty() ? nullptr : std::fopen(origPath_.c_str(), "rb");
              if (!f) return false;
              OrigHeader h{};
@@ -896,7 +1392,7 @@ jobs:
              std::fclose(f);
              return ok;
            }
-          @@ -130,8 +186,8 @@ bool StationIcon::saveOrigFile() {
+          @@ -130,8 +205,8 @@ bool StationIcon::saveOrigFile() {
              if (origPath_.empty()) return true;  // (tests) kept in memory only
              FILE* f = std::fopen(origPath_.c_str(), "wb");
              if (!f) return false;
@@ -907,7 +1403,7 @@ jobs:
              return std::fclose(f) == 0 && ok;
            }
            
-          @@ -149,7 +205,7 @@ void StationIcon::step(double now, bool fast) {
+          @@ -149,7 +224,7 @@ void StationIcon::step(double now, bool fast) {
                case Stage::Start: {
                  Saved prev{};
                  if (m_.read(block_ + kOffState, &prev, sizeof prev) && !std::memcmp(prev.magic, "ICON", 4) && prev.hash == hash_) s_ = prev;
@@ -916,7 +1412,7 @@ jobs:
                  if (s_.haveOrig && !loadOrig()) {
                    s_.haveOrig = 0;
                    logf("icon: the original icon saved by an earlier run isn't there (or is from another game session)");
-          @@ -166,28 +222,31 @@ void StationIcon::step(double now, bool fast) {
+          @@ -166,28 +241,31 @@ void StationIcon::step(double now, bool fast) {
                  return;
                }
                case Stage::SaveOrig: {
@@ -952,7 +1448,7 @@ jobs:
                      staged_ = id;
                      return;  // the post goes out on the next step, right after a fresh check
                    }
-          @@ -195,7 +254,7 @@ void StationIcon::step(double now, bool fast) {
+          @@ -195,7 +273,7 @@ void StationIcon::step(double now, bool fast) {
                    struct {
                      uint64_t src, dst, slot, tex;
                      uint32_t len;
@@ -961,7 +1457,7 @@ jobs:
                    uint32_t cnt[4] = {};  // done, ok, refused, busy
                    m_.read(a_.job + kJobDone, cnt, sizeof cnt);
                    jobOk0_ = cnt[1], jobRef0_ = cnt[2];
-          @@ -206,11 +265,11 @@ void StationIcon::step(double now, bool fast) {
+          @@ -206,11 +284,11 @@ void StationIcon::step(double now, bool fast) {
                    stage_ = Stage::JobWait;
                    return;
                  }
@@ -975,7 +1471,7 @@ jobs:
                  return;
                }
                case Stage::JobWait: {
-          @@ -243,6 +302,13 @@ void StationIcon::step(double now, bool fast) {
+          @@ -243,6 +321,13 @@ void StationIcon::step(double now, bool fast) {
                return;
              }
              why_ = nullptr;
@@ -989,7 +1485,7 @@ jobs:
              if (!(r == res_)) res_ = r, shownGen_ = ~0ull;  // (re)loaded: its content is checked below
              if (!s_.haveOrig) {
                if (s_.ours) return;  // can't tell the original from ours this session: never saved as the original
-          @@ -259,10 +325,13 @@ void StationIcon::step(double now, bool fast) {
+          @@ -259,10 +344,13 @@ void StationIcon::step(double now, bool fast) {
                shownGen_ = gen;  // the game's own icon is there and wanted
                return;
              }
@@ -1004,7 +1500,7 @@ jobs:
                logf("icon: the game reloaded the icon: writing ours again");
              }
              if (want && !s_.ours) s_.ours = 1, save();  // before the first write: a crash mid-write is known to the next run
-          @@ -272,10 +341,10 @@ void StationIcon::step(double now, bool fast) {
+          @@ -272,10 +360,10 @@ void StationIcon::step(double now, bool fast) {
            }
            
            void StationIcon::restore() {
@@ -1018,7 +1514,7 @@ jobs:
              }
              // not streamed in: the game loads its own icon the next time
           diff --git a/src/game/station_icon.hpp b/src/game/station_icon.hpp
-          index cd31d89..7568639 100644
+          index cd31d89..515deed 100644
           --- a/src/game/station_icon.hpp
           +++ b/src/game/station_icon.hpp
           @@ -3,11 +3,12 @@
@@ -1049,20 +1545,22 @@ jobs:
            #include <cstdint>
            #include <memory>
            #include <mutex>
-          @@ -38,7 +40,11 @@ class StationIcon {
+          @@ -38,7 +40,13 @@ class StationIcon {
             public:
              static constexpr uint64_t kOffStaging = 0x18000, kOffState = 0x38400;  // in our block
              static constexpr size_t kBytes = 0x10000, kTile = 0x1000, kTiles = 16;
           -  static constexpr uint32_t kCheckTile = 5;  // near the middle: covers differ there, not just in the corners
+          +  enum class Format { Unknown, Bc7, Bc1 };
           +  struct Layout {
           +    uint16_t w = 0, h = 0, cols = 0, rows = 0;
           +    uint32_t tiles = 0, bytes = 0;
-          +    bool valid() const { return w && h && bytes && tiles; }
+          +    Format fmt = Format::Unknown;
+          +    bool valid() const { return w && h && bytes && tiles && fmt != Format::Unknown; }
           +  };
              struct Addrs {
                uint64_t mgrGlobal = 0;  // VA of the radio manager pointer
                uint32_t ui = 0, uiCount = 0;
-          @@ -48,9 +54,12 @@ class StationIcon {
+          @@ -48,9 +56,12 @@ class StationIcon {
              StationIcon(GameMemory& m, Addrs a, uint64_t block, uint32_t hash, std::string origPath)
                  : m_(m), a_(a), block_(block), hash_(hash), origPath_(std::move(origPath)) {}
            
@@ -1077,7 +1575,7 @@ jobs:
              // Sink thread, every loop. fast = the wheel is open (the game streams icons in then).
              void step(double now, bool fast);
              // On exit: the original back, if ours is in the texture (bounded: one pass over the tiles).
-          @@ -66,7 +75,11 @@ class StationIcon {
+          @@ -66,7 +77,11 @@ class StationIcon {
              };
              struct Res {
                uint64_t slot = 0, tex = 0, px = 0;
@@ -1090,7 +1588,7 @@ jobs:
              };
              enum class Stage { Start, Idle, SaveOrig, Write, JobWait };
              bool loadOrig();
-          @@ -91,6 +104,7 @@ class StationIcon {
+          @@ -91,6 +106,7 @@ class StationIcon {
              Saved s_{};
              std::vector<uint8_t> orig_;
              uint64_t row_ = 0;
@@ -1098,7 +1596,7 @@ jobs:
              Res res_;
              uint32_t tile_ = 0;
              std::shared_ptr<const std::vector<uint8_t>> writing_;  // what the Write stage puts in (null = the original)
-          @@ -102,6 +116,7 @@ class StationIcon {
+          @@ -102,6 +118,7 @@ class StationIcon {
              bool jobLate_ = false;
              double next_ = 0;
              uint32_t written_ = 0, misses_ = 0;
@@ -1161,10 +1659,10 @@ jobs:
              if (s_.unlocked) {
                Mgr g;
           diff --git a/src/main.cpp b/src/main.cpp
-          index 8318b40..4ce02f0 100644
+          index 8318b40..f3914eb 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
-          @@ -180,13 +180,14 @@ int main(int argc, char** argv) {
+          @@ -180,15 +180,17 @@ int main(int argc, char** argv) {
                  }
                  sr::SigValues builtin;
                  if (builtin.parse(sr::builtinSigsText()))
@@ -1180,8 +1678,11 @@ jobs:
           +    native->setBassDb(cfg.bassDb);
                native->setTakeover(true);
                native->setSongLine(cfg.songLine);
+          +    native->setHideSong(cfg.hideSong);
                native->setStationHash(cfg.radioStation);
-          @@ -338,6 +339,10 @@ int main(int argc, char** argv) {
+               native->setHint(cfg.wheelHint);
+               native->setIcon(cfg.wheelIcon);
+          @@ -338,6 +340,10 @@ int main(int argc, char** argv) {
                } else {
                  target = spotify;
                }
@@ -1205,10 +1706,18 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..70fa235 100644
+          index 0389891..ac6232d 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
-          @@ -27,19 +27,23 @@ struct MixerState {
+          @@ -12,6 +12,7 @@
+           #include <cstring>
+           
+           #include "../art/bc7.hpp"
+          +#include "../art/bc1.hpp"
+           #include "../art/cover_art.hpp"
+           #include "../art/no_artwork.hpp"
+           #include "../game/mixer/mixer_bin.h"
+          @@ -27,19 +28,23 @@ struct MixerState {
              uint32_t poolOff, tickOff, target, wpos, rpos, lastTick;
              float gain;
              uint32_t calls, hits, ticks, under, enabled;
@@ -1235,7 +1744,7 @@ jobs:
                          "MixerState must match mixer.c");
            static_assert(SongLine::kOffState + 0x100 <= StationIcon::kOffState);
            
-          @@ -71,8 +75,25 @@ bool NativeSink::chooseSigs() {
+          @@ -71,8 +76,25 @@ bool NativeSink::chooseSigs() {
              for (const auto& t : tables_) {
                const auto v = t.values.verify(mem_, base_);
                using K = SigValues::Verdict::Kind;
@@ -1263,7 +1772,7 @@ jobs:
                  if (!others.empty()) logf("native: signatures:%s", others.c_str());
                  logf("native: signatures: %s (%d of %d live checks match)", t.origin.c_str(), v.matched, v.total);
                  sigs_ = t.values;
-          @@ -80,8 +101,8 @@ bool NativeSink::chooseSigs() {
+          @@ -80,8 +102,8 @@ bool NativeSink::chooseSigs() {
                  return true;
                }
                if (v.kind == K::NoChecks) {
@@ -1274,7 +1783,7 @@ jobs:
                  continue;
                }
                char b[160];
-          @@ -96,6 +117,13 @@ bool NativeSink::chooseSigs() {
+          @@ -96,6 +118,13 @@ bool NativeSink::chooseSigs() {
                sigsOrigin_ = unchecked->origin;
                return true;
              }
@@ -1288,7 +1797,37 @@ jobs:
              logf("native: no signature table fits this game version: not installing (built for %s; a gta6-sigs.txt from "
                   "sigscan export adds another version)", builtinSigsName());
              notify(std::string("Radio 305: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
-          @@ -212,6 +240,59 @@ bool NativeSink::isOurBlock(uint64_t b) {
+          @@ -135,12 +164,23 @@ bool NativeSink::resolve() {
+                   logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
+                   return false;
+                 }
+          -    if (songLineOn_ && !loadTrackInfoAddrs(songLineAddrs_.track, base_, [this](const char* key, uint64_t& value) {
+          -          if (sigs_.get(key, value)) return true;
+          -          logf("native: signature value '%s' missing: song_line disabled (refresh gta6-sigs.txt)", key);
+          -          return false;
+          -        }))
+          -      songLineOn_ = false;
+          +    if (songLineOn_ || hideSong_) {
+          +      std::string missing;
+          +      if (!loadTrackInfoAddrs(songLineAddrs_.track, base_, [this, &missing](const char* key, uint64_t& value) {
+          +            if (sigs_.get(key, value)) return true;
+          +            missing = key;
+          +            return false;
+          +          })) {
+          +        if (songLineOn_) {
+          +          logf("native: signature value '%s' missing: song_line disabled (refresh gta6-sigs.txt)", missing.c_str());
+          +          songLineOn_ = false;
+          +        }
+          +        if (hideSong_) {
+          +          logf("native: signature value '%s' missing: hide_song disabled (refresh gta6-sigs.txt)", missing.c_str());
+          +          hideSong_ = false;
+          +        }
+          +      }
+          +    }
+               if (iconOn_) {
+                 const struct {
+                   const char* n;
+          @@ -212,6 +252,59 @@ bool NativeSink::isOurBlock(uint64_t b) {
            }
            
            bool NativeSink::install(double now) {
@@ -1348,7 +1887,7 @@ jobs:
              if (!resolve()) return false;
              auto why = [&](const char* r) {  // each reason once, until it changes
                if (lastWhy_ != r) logf("native: not installed yet: %s", r);
-          @@ -352,6 +433,7 @@ bool NativeSink::install(double now) {
+          @@ -352,6 +445,7 @@ bool NativeSink::install(double now) {
              logf("native: mixer installed at %#llx (station sound id %d, chained to %#llx%s)", (unsigned long long)block, target,
                   (unsigned long long)old, isGen ? ": GenerateFrame" : ": another mod's hook");
              return true;
@@ -1356,26 +1895,45 @@ jobs:
            }
            
            void NativeSink::setChannel(const std::string& name) {
-          @@ -440,8 +522,9 @@ void NativeSink::stepTakeover(double now) {
+          @@ -412,6 +506,8 @@ void NativeSink::stepTakeover(double now) {
+               tkTextGen_ = 0, tkWhy_ = nullptr;
+               wr_.reset();
+               icon_.reset();
+          +    hider_.reset();
+          +    if (hideSong_ && songLineAddrs_.track.vtable) hider_ = std::make_unique<SongHider>(mem_, songLineAddrs_.track);
+               if (liveLabel_ != WheelRefresh::Mode::Off)
+                 wr_ = std::make_unique<WheelRefresh>(
+                     mem_, WheelRefresh::Addrs{base_ + a_.events, base_ + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
+          @@ -439,9 +535,13 @@ void NativeSink::stepTakeover(double now) {
+             const StationTakeover::Status was = tkStatus_;
              tkStatus_ = tk_->step(now);
              if (wr_ && tk_->songLineChanged()) wr_->request();
-             if (tkStatus_ == StationTakeover::Status::SteppedAside && was != tkStatus_ && icon_) {
+          -  if (tkStatus_ == StationTakeover::Status::SteppedAside && was != tkStatus_ && icon_) {
           -    icon_->restore();  // another mod took the station: its own icon back too (one 64 KB write)
-          +    icon_->restore();  // another mod took the station: its own icon back too (one whole-icon write)
-               icon_.reset();
-          +    iconW_ = iconH_ = 0;
+          -    icon_.reset();
+          +  if (tkStatus_ == StationTakeover::Status::SteppedAside && was != tkStatus_) {
+          +    if (hider_) hider_->restore();
+          +    if (icon_) {
+          +      icon_->restore();  // another mod took the station: its own icon back too (one whole-icon write)
+          +      icon_.reset();
+          +      iconW_ = iconH_ = 0;
+          +    }
              }
              if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
              tkWhy_ = tk_->why();
-          @@ -518,6 +601,7 @@ void NativeSink::uninstall() {
+          @@ -516,8 +616,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
+           
+           void NativeSink::uninstall() {
              if (!block_) return;
+          +  if (hider_) hider_->restore();
+          +  hider_.reset();
              if (icon_ && mem_.attached() && mem_.pid() == pid_) icon_->restore();
              icon_.reset();
-          +  iconW_ = iconH_ = 0;
+          +  iconW_ = iconH_ = 0, iconFmt_ = 0;
              if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
              tk_.reset();
              if (mem_.attached() && mem_.pid() == pid_) {
-          @@ -546,6 +630,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+          @@ -546,6 +649,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
              return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
            }
            
@@ -1422,15 +1980,26 @@ jobs:
            void NativeSink::step(double now) {
              if (!mem_.attached()) {
                block_ = 0;
-          @@ -610,6 +734,7 @@ void NativeSink::step(double now) {
+          @@ -560,6 +703,8 @@ void NativeSink::step(double now) {
+               block_ = 0;
+             }
+             if (!block_) {
+          +    if (hider_) hider_->restore();
+          +    hider_.reset();
+               tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
+               icon_.reset();
+               if (now >= nextTry_) {
+          @@ -609,7 +754,8 @@ void NativeSink::step(double now) {
+               }
                lastCalls_ = calls, lastTick_ = tick;
              }
-             if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now);
+          -  if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now);
+          +  if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now), stepHideSong(now);
           +  pollGamePause(now);
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -617,7 +742,7 @@ void NativeSink::step(double now) {
+          @@ -617,7 +763,7 @@ void NativeSink::step(double now) {
                  const uint32_t dt = ms.ticks - statTicks_, dh = ms.hits - statHits_, du = ms.under - statUnder_;
                  const uint32_t dsil = ms.silenced - statSil_, dsw = ms.switches - statSw_;
                  if (statTicks_ && (dsil || dsw))
@@ -1439,7 +2008,7 @@ jobs:
                  statSil_ = ms.silenced, statSw_ = ms.switches;
                  const float lim = leveler_.takeMinLimiter();
                  const int peak = leveler_.takePeak();
-          @@ -644,6 +769,14 @@ void NativeSink::step(double now) {
+          @@ -644,6 +790,14 @@ void NativeSink::step(double now) {
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
@@ -1454,7 +2023,7 @@ jobs:
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +802,17 @@ void NativeSink::step(double now) {
+          @@ -669,6 +823,17 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
@@ -1472,7 +2041,7 @@ jobs:
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
                if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
-          @@ -689,7 +833,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
+          @@ -689,7 +854,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
            void NativeSink::queueArt(const std::vector<uint8_t>& rgba) {
              {
                std::lock_guard<std::mutex> l(artMu_);
@@ -1482,7 +2051,7 @@ jobs:
              }
              artCv_.notify_one();
            }
-          @@ -707,11 +852,24 @@ void NativeSink::stepIcon(double now) {
+          @@ -707,15 +873,42 @@ void NativeSink::stepIcon(double now) {
                iconGen_ = ~0ull, iconWhy_ = nullptr;
              }
              if (iconGen_ != artGen_.load()) {
@@ -1498,18 +2067,36 @@ jobs:
              }
              icon_->step(now, wasOpen_);
           +  const StationIcon::Layout lay = icon_->layout();
-          +  if (lay.valid() && (lay.w != iconW_ || lay.h != iconH_)) {
-          +    iconW_ = lay.w, iconH_ = lay.h;
+          +  const int layFmt = int(lay.fmt);
+          +  if (lay.valid() && (lay.w != iconW_ || lay.h != iconH_ || layFmt != iconFmt_)) {
+          +    iconW_ = lay.w, iconH_ = lay.h, iconFmt_ = layFmt;
           +    {
           +      std::lock_guard<std::mutex> l(artMu_);
-          +      artW_ = lay.w, artH_ = lay.h;
+          +      artW_ = lay.w, artH_ = lay.h, artFmt_ = layFmt;
           +    }
           +    artCv_.notify_one();
           +  }
              if (icon_->why() != iconWhy_ && icon_->why()) logf("native: icon: %s", icon_->why());
              iconWhy_ = icon_->why();
            }
-          @@ -743,26 +901,36 @@ bool NativeSink::start(PcmPipeline& pipe) {
+           
+          +// Data-only hiding of the game's own now-playing line: while our station is tuned, zero the
+          +// text marker ids of its current stream (NoSong) and restore them on tune-away/stream change/stop.
+          +void NativeSink::stepHideSong(double now) {
+          +  if (!hider_ || !hideSong_) return;
+          +  uint64_t station = tk_ ? tk_->station() : 0;
+          +  bool tuned = false;
+          +  if (station && tkStatus_ == StationTakeover::Status::Active) {
+          +    uint64_t mgr = 0, cur = 0;
+          +    tuned = mem_.read(base_ + a_.mgr, &mgr, 8) && mgr && mem_.read(mgr + a_.tuned, &cur, 8) && cur == station;
+          +  }
+          +  hider_->step(now, station, tuned, wasOpen_);
+          +}
+          +
+           bool NativeSink::prepare(PcmPipeline& pipe) {
+             pipe_ = &pipe;
+             scratch_.resize(size_t(kHighWater) * 2);
+          @@ -743,26 +936,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
                  }
                });
              if (takeover_ && iconOn_)
@@ -1520,8 +2107,9 @@ jobs:
           -        artCv_.wait(l, [this] { return !running_ || artPending_; });
           +        artCv_.wait(l, [this] {
           +          if (!running_) return true;
-          +          const bool dims = artW_ > 0 && artH_ > 0;
-          +          const bool changed = artSrcGen_ != artEncSrcGen_ || (dims && (artW_ != artEncW_ || artH_ != artEncH_));
+          +          const bool dims = artW_ > 0 && artH_ > 0 && artFmt_ != 0;
+          +          const bool changed = artSrcGen_ != artEncSrcGen_ ||
+          +                               (dims && (artW_ != artEncW_ || artH_ != artEncH_ || artFmt_ != artEncFmt_));
           +          return changed && (artRgba_.empty() || dims);
           +        });
                    if (!running_) break;
@@ -1529,7 +2117,7 @@ jobs:
           -        in.swap(artIn_);
           -        artPending_ = false;
           +        const std::vector<uint8_t> in = artRgba_;
-          +        const int w = artW_, h = artH_;
+          +        const int w = artW_, h = artH_, fmt = artFmt_;
           +        const uint64_t srcGen = artSrcGen_;
                    l.unlock();
                    std::shared_ptr<const std::vector<uint8_t>> pic;
@@ -1541,27 +2129,36 @@ jobs:
                      const double t0 = steadyNow();
           -          pic = std::make_shared<const std::vector<uint8_t>>(bc7::encodeIcon(big.data()));
           -          logf("native: icon: picture encoded (256x256 BC7) in %.0f ms", (steadyNow() - t0) * 1000);
-          +          auto bytes = bc7::encodeIcon(big.data(), w, h);
+          +          const bool bc1 = fmt == int(StationIcon::Format::Bc1);
+          +          auto bytes = bc1 ? bc1::encodeImage(big.data(), w, h) : bc7::encodeIcon(big.data(), w, h);
           +          if (!bytes.empty()) pic = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
-          +          logf("native: icon: picture encoded (%dx%d BC7, %zu bytes) in %.0f ms", w, h, pic ? pic->size() : 0,
-          +               (steadyNow() - t0) * 1000);
+          +          logf("native: icon: picture encoded (%dx%d %s, %zu bytes) in %.0f ms", w, h, bc1 ? "BC1" : "BC7",
+          +               pic ? pic->size() : 0, (steadyNow() - t0) * 1000);
                    }
                    l.lock();
           -        art_ = std::move(pic);
           -        ++artGen_;
-          +        if (artSrcGen_ == srcGen && artW_ == w && artH_ == h) {
+          +        if (artSrcGen_ == srcGen && artW_ == w && artH_ == h && artFmt_ == fmt) {
           +          art_ = std::move(pic);
-          +          artEncSrcGen_ = srcGen, artEncW_ = w, artEncH_ = h;
+          +          artEncSrcGen_ = srcGen, artEncW_ = w, artEncH_ = h, artEncFmt_ = fmt;
           +          ++artGen_;
           +        }
                  }
                });
              thread_ = std::thread([this] {
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 2d9cdbb..eaf6410 100644
+          index 2d9cdbb..3511f82 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
-          @@ -57,9 +57,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -34,6 +34,7 @@
+           #include "../game/game_kernel.hpp"
+           #include "../game/game_memory.hpp"
+           #include "../game/sig_values.hpp"
+          +#include "../game/song_hider.hpp"
+           #include "../game/station_icon.hpp"
+           #include "../game/station_takeover.hpp"
+           #include "../game/trigger_gesture.hpp"
+          @@ -57,9 +58,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
              struct SigTable {
                std::string origin;  // for the log
                SigValues values;
@@ -1576,7 +2173,7 @@ jobs:
              NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
                  : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
              const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
-          @@ -74,6 +77,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -74,10 +78,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
            
              void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
              void setBoostDb(float db) { leveler_.setBoostDb(db); }
@@ -1584,7 +2181,13 @@ jobs:
              // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
              // before start().
              void setTakeover(bool on) { takeover_ = on; }
-          @@ -86,6 +90,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             void setSongLine(bool on) { songLineOn_ = on; }  // before start()
+          +  // Data-only hiding of the station's own now-playing line (zeroes the stream's text marker ids).
+          +  void setHideSong(bool on) { hideSong_ = on; }
+             void setStationHash(uint32_t h) { hash_ = h; }
+             void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
+             // MetadataSink: the song shown under the channel name (takeover only).
+          @@ -86,6 +93,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
              // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
              // (TriggerGesture). The handler runs on its own thread, never on the audio one.
              void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
@@ -1593,7 +2196,7 @@ jobs:
              // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
              void setHint(bool on) { hint_ = on; ++textGen_; }
              // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
-          @@ -180,6 +186,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -180,6 +189,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              BlockMapper mapper_;
              std::vector<SigTable> tables_;
              bool allowUnchecked_;
@@ -1601,7 +2204,17 @@ jobs:
              SigValues sigs_;           // the chosen table
              std::string sigsOrigin_;   // its origin; empty until chosen
              bool sigsRefused_ = false; // no table fits this game: never install
-          @@ -208,6 +215,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -193,6 +203,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             uint32_t hash_ = kStationHash;
+             bool takeover_ = false;
+             bool songLineOn_ = false;
+          +  bool hideSong_ = false;  // set by main (default true in config); NativeSink tests leave it off
+          +  std::unique_ptr<SongHider> hider_;
+          +  void stepHideSong(double now);
+             SongLineAddrs songLineAddrs_;
+             std::unique_ptr<StationTakeover> tk_;
+             std::atomic<StationTakeover::Status> tkStatus_{StationTakeover::Status::Waiting};
+          @@ -208,6 +221,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
              double nextPoll_ = 0;
              bool wasOpen_ = false;
              std::function<void(TriggerGesture::Event)> onInput_;
@@ -1615,7 +2228,7 @@ jobs:
              std::atomic<bool> hint_{true};
              void checkHintFile(double now);
              std::string hintOverride_[2];  // guarded by textMu_
-          @@ -215,17 +229,20 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -215,17 +235,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
              long long hintStamp_ = -1;
              WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
              std::unique_ptr<WheelRefresh> wr_;
@@ -1627,6 +2240,7 @@ jobs:
              std::unique_ptr<StationIcon> icon_;
              const char* iconWhy_ = nullptr;
           +  uint16_t iconW_ = 0, iconH_ = 0;  // sink thread: the layout last seen on icon_
+          +  int iconFmt_ = 0;
              std::thread artThread_;
              std::mutex artMu_;
              std::condition_variable artCv_;
@@ -1634,8 +2248,8 @@ jobs:
           -  bool artPending_ = false;                            // guarded by artMu_
           +  std::vector<uint8_t> artRgba_;                       // guarded by artMu_: latest 128x128 RGBA (empty = none)
           +  uint64_t artSrcGen_ = 0, artEncSrcGen_ = 0;          // guarded by artMu_
-          +  int artW_ = 0, artH_ = 0;                            // guarded by artMu_: target icon dims (0 = unknown)
-          +  int artEncW_ = 0, artEncH_ = 0;                      // guarded by artMu_: dims of art_
+          +  int artW_ = 0, artH_ = 0, artFmt_ = 0;               // guarded by artMu_: target icon dims/format (0 = unknown)
+          +  int artEncW_ = 0, artEncH_ = 0, artEncFmt_ = 0;      // guarded by artMu_: dims/format of art_
              std::shared_ptr<const std::vector<uint8_t>> art_;    // guarded by artMu_ (null = the station's own icon)
              std::atomic<uint64_t> artGen_{0};
              uint64_t iconGen_ = 0;
@@ -1691,10 +2305,18 @@ jobs:
              bool resumeSpotify_ = false;   // we paused it when leaving folder 0
              bool haveSpotifyNp_ = false;
           diff --git a/tests/bc7_test.cpp b/tests/bc7_test.cpp
-          index f83f8e6..a778dac 100644
+          index f83f8e6..03427ca 100644
           --- a/tests/bc7_test.cpp
           +++ b/tests/bc7_test.cpp
-          @@ -81,6 +81,23 @@ int main(int argc, char** argv) {
+          @@ -9,6 +9,7 @@
+           #include <string>
+           #include <vector>
+           
+          +#include "art/bc1.hpp"
+           #include "art/bc7.hpp"
+           #include "art/cover_art.hpp"
+           #include "platform/platform.hpp"
+          @@ -81,6 +82,41 @@ int main(int argc, char** argv) {
              const double p = psnr(img, decodeIcon(bc));
              std::printf("cover round trip: %.1f dB\n", p);
              CHECK(p > 32);
@@ -1714,6 +2336,24 @@ jobs:
           +      }
           +    CHECK(seen8.size() == 2048);
           +    CHECK(bc7::iconBlockOffset(16, 0, 4) == 4096 && bc7::iconBlockOffset(0, 16, 4) == 4 * 4096);
+          +  }
+          +  // BC1 256x256 (32 KB, 8 tiles of 128x64 px, same 16x16-unit swizzle, two blocks per unit)
+          +  {
+          +    const auto b1 = bc1::encodeImage(img.data(), 256, 256);
+          +    CHECK(b1.size() == 32768);
+          +    std::set<size_t> seen1;
+          +    for (int y = 0; y < 64; ++y)
+          +      for (int x = 0; x < 64; ++x) {
+          +        const size_t o = bc1::blockOffset(x, y, 2);
+          +        CHECK(o % 8 == 0 && o < b1.size());
+          +        seen1.insert(o);
+          +      }
+          +    CHECK(seen1.size() == 4096);
+          +    // tile 0: unit (0,0) is blocks (0,0) and (1,0): 8 bytes apart at offset 0; unit (1,0) is at 16
+          +    CHECK(bc1::blockOffset(0, 0, 2) == 0 && bc1::blockOffset(1, 0, 2) == 8);
+          +    CHECK(bc1::blockOffset(2, 0, 2) == 16 * 4);   // unit x=1 -> swizzle index bit 2 (4), *16
+          +    CHECK(bc1::blockOffset(32, 0, 2) == 4096);    // second tile column
+          +    CHECK(bc1::blockOffset(0, 16, 2) == 2 * 4096);  // second tile row
           +  }
              if (argc > 2)
                if (FILE* f = std::fopen(argv[2], "wb")) std::fwrite(bc.data(), 1, bc.size(), f), std::fclose(f);
@@ -1795,8 +2435,137 @@ jobs:
              // 6. underrun: nothing consumed; the first silent block fades from the last frame (767) to 0,
              //    the next is silence, and the audio after it fades in
              setTick(++tick);
+          diff --git a/tests/song_hider_test.cpp b/tests/song_hider_test.cpp
+          new file mode 100644
+          index 0000000..da12b66
+          --- /dev/null
+          +++ b/tests/song_hider_test.cpp
+          @@ -0,0 +1,123 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Copyright (C) 2026 ZackBeal
+          +// SongHider against a fake game: it zeroes the stream marker ids while tuned (NoSong), leaves
+          +// other stations alone, restores them on tune-away/restore, and patches a new stream after a
+          +// song change without touching the old (possibly reused) object.
+          +#include <cassert>
+          +#include <cstdint>
+          +#include <cstring>
+          +#include <map>
+          +
+          +#include "game/song_hider.hpp"
+          +
+          +namespace {
+          +class FakeMemory : public sr::GameMemory {
+          + public:
+          +  bool attach() override { return true; }
+          +  bool attached() const override { return true; }
+          +  bool read(uint64_t addr, void* dst, size_t n) override {
+          +    auto* out = static_cast<uint8_t*>(dst);
+          +    for (size_t i = 0; i < n; ++i) {
+          +      const auto it = bytes.find(addr + i);
+          +      if (it == bytes.end()) return false;
+          +      out[i] = it->second;
+          +    }
+          +    return true;
+          +  }
+          +  bool write(uint64_t addr, const void* src, size_t n) override {
+          +    ++writes;
+          +    const auto* in = static_cast<const uint8_t*>(src);
+          +    for (size_t i = 0; i < n; ++i) bytes[addr + i] = in[i];
+          +    return true;
+          +  }
+          +  template <class T>
+          +  void put(uint64_t addr, const T& value) {
+          +    const auto* src = reinterpret_cast<const uint8_t*>(&value);
+          +    for (size_t i = 0; i < sizeof value; ++i) bytes[addr + i] = src[i];
+          +  }
+          +  template <class T>
+          +  T get(uint64_t addr) {
+          +    T v{};
+          +    read(addr, &v, sizeof v);
+          +    return v;
+          +  }
+          +  std::map<uint64_t, uint8_t> bytes;
+          +  int writes = 0;
+          +};
+          +}  // namespace
+          +
+          +int main() {
+          +  sr::TrackInfoAddrs a;
+          +  a.audioEngine = 0x1000; a.vtable = 0x2000; a.clockFn = 0x3000;
+          +  a.streamCount = 0x14; a.streams = 0x18; a.kind = 0x90; a.state = 0x54;
+          +  a.readySlot = 0x50; a.readyFlag = 0x62; a.readyEntries = 0x1B80; a.tick = 0x1548;
+          +  a.clockSlot = 0x90; a.markerCount = 0xBC; a.markers = 0xC0;
+          +  a.clockStart = 0x80; a.clockStation = 0x78; a.clockStride = 0x468;
+          +  a.clockActive = 0x4A08; a.clockTime = 0x45A8; a.clockOffset = 0x88;
+          +  a.handleRef = 0x344; a.handleId = 0x340;
+          +  constexpr uint64_t station = 0x6000, list = 0x7000, stream = 0x8000, stream2 = 0x9000;
+          +  constexpr uint64_t engine = 0x10000, markers = 0x20000, markers2 = 0x22000;
+          +  constexpr uint16_t sid = 52;
+          +  const uint64_t clock = engine + sid * a.clockStride;
+          +  FakeMemory m;
+          +  m.put(station + 8, sid);
+          +  m.put<uint32_t>(station + a.streamCount, 1);
+          +  m.put(station + a.streams, list);
+          +  m.put<uint64_t>(list, stream);
+          +  auto setupStream = [&](uint64_t st, uint64_t mk, int32_t id) {
+          +    m.put<uint32_t>(st + a.kind, 0x21);
+          +    m.put<uint32_t>(st + a.state, 5);
+          +    m.put(st, a.vtable);
+          +    m.put(a.vtable + a.clockSlot, a.clockFn);
+          +    m.put(st + a.clockStation, station);
+          +    m.put(st + a.clockStart, 0.0);
+          +    m.put(st + a.clockOffset, 0.0);
+          +    m.put<uint8_t>(clock + a.clockActive, 1);
+          +    m.put(clock + a.clockTime, 1.0);
+          +    const uint32_t row[2] = {0, uint32_t(id)};
+          +    m.put(mk, row);
+          +    m.put<uint32_t>(st + a.markerCount, 1);
+          +    m.put(st + a.markers, mk);
+          +  };
+          +  m.put(a.audioEngine, engine);
+          +  setupStream(stream, markers, 1409);
+          +
+          +  sr::SongHider h(m, a);
+          +  auto idAt = [&](uint64_t mk) { return m.get<int32_t>(mk + 4); };
+          +  // tune away: nothing happens
+          +  h.step(1.0, station, false, false);
+          +  assert(idAt(markers) == 1409 && !h.active());
+          +  // tuned: marker id becomes 0 (NoSong), later polls don't rewrite
+          +  h.step(1.1, station, true, false);
+          +  assert(idAt(markers) == 0 && h.active() && h.hiddenStream() == stream);
+          +  const int w = m.writes;
+          +  h.step(1.3, station, true, false);
+          +  assert(m.writes == w);
+          +  // tune away: original id restored
+          +  h.step(1.5, station, false, false);
+          +  assert(idAt(markers) == 1409 && !h.active());
+          +
+          +  // a new stream replaces the old one at a song change
+          +  h.step(2.0, station, true, false);
+          +  assert(idAt(markers) == 0 && h.active());
+          +  m.put<uint64_t>(list, stream2);
+          +  setupStream(stream2, markers2, 5068);
+          +  m.put(clock + a.clockTime, 2.0);
+          +  h.step(2.2, station, true, true);
+          +  assert(idAt(markers2) == 0 && h.active() && h.hiddenStream() == stream2);
+          +  assert(idAt(markers) == 0);  // old object left alone
+          +  // restore only touches the current (stream2) table
+          +  h.restore();
+          +  assert(idAt(markers2) == 5068 && idAt(markers) == 0 && !h.active());
+          +
+          +  // already hidden (e.g. after a payload restart): no writes
+          +  m.put<int32_t>(markers2 + 4, 0);
+          +  const int w2 = m.writes;
+          +  sr::SongHider h2(m, a);
+          +  h2.step(3.0, station, true, false);
+          +  assert(m.writes == w2 && !h2.active());
+          +  h2.restore();
+          +  assert(idAt(markers2) == 0);
+          +  std::puts("song_hider: ok");
+          +  return 0;
+          +}
           diff --git a/tests/station_icon_test.cpp b/tests/station_icon_test.cpp
-          index 676caa5..bdd7eae 100644
+          index 676caa5..2e8e775 100644
           --- a/tests/station_icon_test.cpp
           +++ b/tests/station_icon_test.cpp
           @@ -52,7 +52,7 @@ class Regions final : public GameMemory {
@@ -1828,7 +2597,7 @@ jobs:
              for (size_t i = 0; i < StationIcon::kBytes; ++i) g.at(PX + i, 1)[0] = uint8_t(i * 7 + 1);  // the game's icon
            }
            void streamIn(Regions& g, bool in) {
-          @@ -201,15 +205,24 @@ int main() {
+          @@ -201,15 +205,43 @@ int main() {
                CHECK(pixels(h) == *P);
              }
              std::remove(ORIGFILE);
@@ -1848,6 +2617,25 @@ jobs:
           +    ic.setPicture(P8);
           +    run(ic, t, 1);
           +    CHECK(ic.written() == 1 && ic.layout().w == 256 && ic.layout().h == 128 && ic.layout().bytes == 8 * 0x1000 &&
+          +          std::memcmp(h.at(PX, 8 * 0x1000), P8->data(), 8 * 0x1000) == 0);
+          +    ic.setPicture(nullptr);
+          +    run(ic, t, 1);
+          +    CHECK(std::memcmp(h.at(PX, 8 * 0x1000), o.data(), 8 * 0x1000) == 0);
+          +  }
+          +  {  // a 256x256 BC1 (4 bpp, 32 KB, 8 tiles of 128x64 px): dims from the texture record +0x38
+          +    Regions h;
+          +    setup(h, 8);
+          +    const uint16_t wh256[2] = {256, 256};
+          +    std::memcpy(h.at(TEX + 0x38, 4), wh256, 4);
+          +    streamIn(h, true);
+          +    std::vector<uint8_t> o(8 * 0x1000);
+          +    std::memcpy(o.data(), h.at(PX, o.size()), o.size());
+          +    const auto P8 = std::make_shared<const std::vector<uint8_t>>(8 * 0x1000, uint8_t(0x3C));
+          +    StationIcon ic(h, addrs(), BLOCK, HASH, "");
+          +    ic.setPicture(P8);
+          +    run(ic, t, 1);
+          +    CHECK(ic.written() == 1 && ic.layout().fmt == StationIcon::Format::Bc1 && ic.layout().w == 256 &&
+          +          ic.layout().h == 256 && ic.layout().bytes == 8 * 0x1000 && ic.layout().cols == 2 && ic.layout().rows == 4 &&
           +          std::memcmp(h.at(PX, 8 * 0x1000), P8->data(), 8 * 0x1000) == 0);
           +    ic.setPicture(nullptr);
                run(ic, t, 1);
