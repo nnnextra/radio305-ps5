@@ -1,0 +1,96 @@
+name: Radio 305 - 14.42 metadata-only diagnostic
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-14-42-readonly.yml'
+      - 'tools/r305-readonly/diag.c'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+      LLVM_CONFIG: /usr/bin/llvm-config-18
+    steps:
+      - name: Check out diagnostic source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Test the metadata parser and mapping checks
+        working-directory: tools/r305-readonly
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -DDIAG_HOST_TEST diag.c -o "$RUNNER_TEMP/diag-host-test"
+          "$RUNNER_TEMP/diag-host-test"
+
+      - name: Check out pinned SDK
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: ${{ env.SDK_COMMIT }}
+          path: sdk-src
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18 make wget xz-utils
+
+      - name: Build pinned SDK
+        working-directory: sdk-src
+        run: |
+          test "$(git rev-parse HEAD)" = "$SDK_COMMIT"
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          mkdir -p "$PS5_PAYLOAD_SDK"
+          make DESTDIR="$PS5_PAYLOAD_SDK" install
+          test -x "$PS5_PAYLOAD_SDK/bin/prospero-clang"
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
+
+      - name: Cross-compile only the diagnostic (no Radio 305 mixer or launcher)
+        run: |
+          mkdir -p diagnostic-release
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -std=gnu11 -O2 -Wall -Wextra -Werror \
+            -ffile-prefix-map="$PWD/=" -Wl,--build-id=md5 \
+            -o diagnostic-release/radio305-metadata-diag.elf tools/r305-readonly/diag.c -lkernel
+          cp tools/r305-readonly/diag.c diagnostic-release/
+          test -s diagnostic-release/radio305-metadata-diag.elf
+          llvm-readelf-18 -h diagnostic-release/radio305-metadata-diag.elf
+          cp sdk-src/LICENSE diagnostic-release/SDK-COPYING.txt
+          cat > diagnostic-release/README.txt <<'INFO'
+          Experimental one-shot PS5 metadata-only diagnostic for PPSA01547.
+          It is not Radio 305, not an installer, and does not play audio.
+          It reads the existing /data/radio305/gta6-sigs.txt file, uses process
+          list and VM map system queries, compares offsets against mapped ranges
+          and permissions, appends a separate log, and exits. It never reads
+          or writes game memory, installs a hook, contacts the network, calls
+          direct SDK kernel memory helpers or retries with a fallback.
+          The normal SDK startup still initializes its own privileges and is
+          not itself a fully read-only operation. A jailbroken console can still
+          crash. This build has not been tested on physical hardware.
+          DO NOT run after a failed jailbreak or alongside game patches.
+          Retrieve any old crash log first. Only if the console and game are
+          demonstrably stable, launch the game and wait until gameplay is
+          loaded before sending this diagnostic once. Do not autoload it.
+          If it fails, stop; do not repeatedly resend it.
+          Log: /data/radio305/readonly-diagnostic.log
+          All MAP OK results mean mapping coverage only, not validation of
+          pointer contents or safety of a game patch. No live fingerprint match
+          is claimed. Unavailable or ambiguous map data are a stop condition.
+          INFO
+          printf '\nDiagnostic source commit: %s\nSDK commit: %s\n' "$GITHUB_SHA" "$SDK_COMMIT" >> diagnostic-release/README.txt
+          printf 'Diagnostic source: https://github.com/%s/tree/%s/tools/r305-readonly\nSDK source: https://github.com/ps5-payload-dev/sdk/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$SDK_COMMIT" >> diagnostic-release/README.txt
+          (cd diagnostic-release && sha256sum radio305-metadata-diag.elf diag.c README.txt SDK-COPYING.txt > SHA256SUMS && sha256sum --check SHA256SUMS)
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: radio305-metadata-diag-14.42
+          path: diagnostic-release/
+          if-no-files-found: error
