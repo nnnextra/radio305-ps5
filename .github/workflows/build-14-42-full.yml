@@ -519,6 +519,39 @@ jobs:
            };
            
            }  // namespace
+          diff --git a/src/game/station_icon.cpp b/src/game/station_icon.cpp
+          index ecb17d0..150b93d 100644
+          --- a/src/game/station_icon.cpp
+          +++ b/src/game/station_icon.cpp
+          @@ -98,8 +98,15 @@ bool StationIcon::resident(Res& r) {
+             r.slot = slots + (uint64_t(idx) << 4);
+             if (!m_.read(r.slot, &sl, sizeof sl) || !sl.tex || !sl.use0 || !sl.use2) return wait("the icon isn't streamed in"), false;
+             if (!m_.read(sl.tex, &t, sizeof t)) return false;
+          -  if (t.vt != a_.texVtable || t.tileSize != kTile || t.tiles != kTiles || t.bytes != kBytes || !t.px)
+          +  if (t.vt != a_.texVtable || t.tileSize != kTile || t.tiles != kTiles || t.bytes != kBytes || !t.px) {
+          +    if (!layoutLogged_) {
+          +      layoutLogged_ = true;
+          +      logf("icon: texture layout vt=%#llx (want %#llx) tileSize=%#x (want %#zx) tiles=%u (want %zu) bytes=%#x (want %#zx) px=%#llx",
+          +           (unsigned long long)t.vt, (unsigned long long)a_.texVtable, unsigned(t.tileSize), size_t(kTile),
+          +           unsigned(t.tiles), size_t(kTiles), unsigned(t.bytes), size_t(kBytes), (unsigned long long)t.px);
+          +    }
+               return wait("the icon isn't a 256x256 streamed icon (left alone)"), false;
+          +  }
+             r.tex = sl.tex, r.px = t.px;
+             return true;
+           }
+          diff --git a/src/game/station_icon.hpp b/src/game/station_icon.hpp
+          index cd31d89..a4a1413 100644
+          --- a/src/game/station_icon.hpp
+          +++ b/src/game/station_icon.hpp
+          @@ -102,6 +102,7 @@ class StationIcon {
+             bool jobLate_ = false;
+             double next_ = 0;
+             uint32_t written_ = 0, misses_ = 0;
+          +  bool layoutLogged_ = false;
+             const char* why_ = nullptr;
+           };
+           
           diff --git a/src/game/station_takeover.cpp b/src/game/station_takeover.cpp
           index 57d0d57..4bead8f 100644
           --- a/src/game/station_takeover.cpp
@@ -618,7 +651,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..8932886 100644
+          index 0389891..1eac473 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -809,12 +842,19 @@ jobs:
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +793,10 @@ void NativeSink::step(double now) {
+          @@ -669,6 +793,17 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
+          +  // After a starve (first play, skip, resume), build a small lead before feeding the game ring;
+          +  // gives Soloist's first packets time to settle instead of stuttering through empty ticks.
+          +  const size_t pipeBuf = pipe_->bufferedFrames();
+          +  if (!prefillHold_ && queued == 0 && pipeBuf > 0 && pipeBuf < 7200) {
+          +    prefillHold_ = true;
+          +    prefillStart_ = now;
+          +  }
           +  if (prefillHold_) {
-          +    if (queued < kHighWater / 2 && now - prefillStart_ < 1.2 && pipe_->bufferedFrames() < 7200) return;
+          +    if (queued < kHighWater / 2 && now - prefillStart_ < 3.0 && pipe_->bufferedFrames() < 7200) return;
           +    prefillHold_ = false;
           +  }
              if (queued < kHighWater) {
