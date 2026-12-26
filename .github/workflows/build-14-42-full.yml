@@ -603,7 +603,7 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/config.cpp b/src/config.cpp
-          index 81b2f54..7d9b15d 100644
+          index 81b2f54..0699596 100644
           --- a/src/config.cpp
           +++ b/src/config.cpp
           @@ -29,6 +29,7 @@ bool Config::set(const std::string& key, const std::string& v) {
@@ -614,15 +614,16 @@ jobs:
              else if (key == "net_port") netPort = std::atoi(v.c_str());
              else if (key == "net_bind") netBind = v;
              else if (key == "soloist_ws") soloistWs = v;
-          @@ -43,6 +44,7 @@ bool Config::set(const std::string& key, const std::string& v) {
+          @@ -43,6 +44,8 @@ bool Config::set(const std::string& key, const std::string& v) {
              else if (key == "cover_source") coverSource = v == "musicbrainz" ? v : "deezer";
              else if (key == "live_label") liveLabel = v == "0" ? 0 : v == "watch" ? 1 : 2;
              else if (key == "song_line") songLine = v == "1";
           +  else if (key == "hide_song") hideSong = v != "0";
+          +  else if (key == "auto_connect") autoConnect = v != "0";
              else if (key == "radio_station") {
                if (v.empty() || v == "thrillbilly") radioStation = 0xFD094486u;
                else if (v == "vault") radioStation = 0x914C61B6u;
-          @@ -101,6 +103,7 @@ void Config::clamp() {
+          @@ -101,6 +104,7 @@ void Config::clamp() {
              };
              fit(volume, 0, 100, "volume");
              fit(boostDb, -24.0f, 18.0f, "boost_db");
@@ -631,7 +632,7 @@ jobs:
              fit(netPort, 1, 65535, "net_port");
              in_addr addr{};
           diff --git a/src/config.hpp b/src/config.hpp
-          index 1f7d29f..3b9e1fc 100644
+          index 1f7d29f..dc3959c 100644
           --- a/src/config.hpp
           +++ b/src/config.hpp
           @@ -31,6 +31,7 @@
@@ -642,16 +643,18 @@ jobs:
            //   music_boost_db=0          the same for your music files
            //
            // The wheel
-          @@ -40,6 +41,8 @@
+          @@ -40,6 +41,10 @@
            //   live_label=1              the open wheel shows a new song at once; watch = log only; 0 = off
            //   song_line=0               1 = use the game's song line when the station has a title text
            //                             (experimental: v1 shows only the first song; leave it at 0)
           +//   hide_song=1               1 = hide the game's own song/artist line on our station (data-only:
           +//                             zeroes the station stream's text marker ids; no code touched)
+          +//   auto_connect=1            1 = ask Soloist to make this console the active Spotify Connect
+          +//                             device when it isn't (and again after Soloist reconnects); 0 = only L3
            //
            // Album art and network
            //   dns=192.0.2.1             DNS server for cover downloads (the payload has no resolver of its
-          @@ -63,6 +66,7 @@ struct Config {
+          @@ -63,6 +68,7 @@ struct Config {
              std::string cover;  // optional JPEG/PNG for the wheel icon (tone/wav sources)
              int volume = 100;
              float boostDb = 6.0f;  // make-up gain before the game, with a peak limiter
@@ -659,11 +662,12 @@ jobs:
              int netPort = 9204;  // source=net listen port
              std::string netBind = "127.0.0.1";
              std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
-          @@ -76,6 +80,7 @@ struct Config {
+          @@ -76,6 +82,8 @@ struct Config {
              std::string coverSource = "deezer";   // cover_source=deezer|musicbrainz
              int liveLabel = 2;                    // live_label=1 (2 = on, the default) | watch (1: log only) | 0
              bool songLine = false;                // song_line=0|1; fall back to the name text during gaps
           +  bool hideSong = true;                 // hide_song=0|1: data-only hiding of the station's own song line
+          +  bool autoConnect = true;              // auto_connect=0|1: activate Soloist automatically when inactive
              uint32_t radioStation = 0xFD094486u;  // the hidden station taken over (Thrillbilly)
              std::string radioDir = "/data/radio305/music";
              std::string spotifyFolder = "Spotify";
@@ -1707,8 +1711,60 @@ jobs:
              logf("takeover: name text back on %d of %u object(s); no-track hook %s%s", back, s_.nText, hook, why.c_str());
              if (s_.unlocked) {
                Mgr g;
+          diff --git a/src/game/trigger_gesture.hpp b/src/game/trigger_gesture.hpp
+          index 73cbcb2..9552521 100644
+          --- a/src/game/trigger_gesture.hpp
+          +++ b/src/game/trigger_gesture.hpp
+          @@ -1,7 +1,8 @@
+           // SPDX-License-Identifier: GPL-3.0-or-later
+           // Copyright (C) 2026 ZackBeal
+           #pragma once
+          -// Wheel triggers for our station: L2 = previous, R2 = next, L2 + R2 together = next input.
+          +// Wheel triggers for our station: L2 = previous, R2 = next, L2 + R2 together = next input,
+          +// L3 click = connect / reconnect Spotify Connect (Soloist "activate").
+           //
+           // A gesture starts with a trigger pressed while the radio wheel is open on our station (a
+           // trigger already held when the wheel opens, e.g. the gas in a car, never starts one). It
+          @@ -17,8 +18,8 @@ namespace sr {
+           
+           class TriggerGesture {
+            public:
+          -  enum class Event { None, Previous, Next, NextChannel };
+          -  static constexpr uint32_t kL2 = 0x1, kR2 = 0x2;  // pad held word bits (live-measured)
+          +  enum class Event { None, Previous, Next, NextChannel, Connect };
+          +  static constexpr uint32_t kL2 = 0x1, kR2 = 0x2, kL3 = 0x200;  // pad held word bits (live-measured)
+             static constexpr int64_t kReleaseMs = 35, kMaxHoldMs = 1500;
+           
+             // One poll: the time, whether the wheel is open on our station, the pad's held word. The
+          @@ -26,7 +27,8 @@ class TriggerGesture {
+             // open counts as held before (not a press).
+             Event feed(int64_t nowMs, bool wheelOnOurs, uint32_t held) {
+               const uint32_t t = held & (kL2 | kR2);
+          -    if (wheelOnOurs && !wasOpen_) last_ = t;
+          +    const bool l3 = (held & kL3) != 0;
+          +    if (wheelOnOurs && !wasOpen_) last_ = t, l3Last_ = l3;
+               wasOpen_ = wheelOnOurs;
+               Event ev = Event::None;
+               if (blocked_) {  // after a dropped long hold: nothing until both triggers are up
+          @@ -46,13 +48,15 @@ class TriggerGesture {
+                   }
+                 }
+               }
+          +    if (ev == Event::None && l3 && !l3Last_ && wheelOnOurs) ev = Event::Connect;  // L3: on press
+          +    l3Last_ = l3;
+               last_ = t;
+               return ev;
+             }
+             bool active() const { return active_; }
+           
+            private:
+          -  bool active_ = false, blocked_ = false, wasOpen_ = false;
+          +  bool active_ = false, blocked_ = false, wasOpen_ = false, l3Last_ = false;
+             uint32_t mask_ = 0, last_ = 0;
+             int64_t start_ = 0, upSince_ = -1;
+           };
           diff --git a/src/main.cpp b/src/main.cpp
-          index 8318b40..f3914eb 100644
+          index 8318b40..58ea131 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
           @@ -180,15 +180,17 @@ int main(int argc, char** argv) {
@@ -1731,7 +1787,34 @@ jobs:
                native->setStationHash(cfg.radioStation);
                native->setHint(cfg.wheelHint);
                native->setIcon(cfg.wheelIcon);
-          @@ -338,6 +340,10 @@ int main(int argc, char** argv) {
+          @@ -205,6 +207,7 @@ int main(int argc, char** argv) {
+                 if (!t) return;
+                 if (e == sr::TriggerGesture::Event::Next) t->next();
+                 else if (e == sr::TriggerGesture::Event::Previous) t->previous();
+          +      else if (e == sr::TriggerGesture::Event::Connect) t->activateDevice();
+               });
+               sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x", cfg.volume, cfg.boostDb, cfg.radioStation);
+             } else if (cfg.sink == "tcp") {
+          @@ -297,7 +300,8 @@ int main(int argc, char** argv) {
+                 sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, std::move(show),
+                                                          sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb}, coverPath);
+                 const std::string device = soloistDeviceName();
+          -      sw->setConnectHint(device.empty() ? "Pick this console in Spotify" : "In Spotify, play on \"" + device + "\"");
+          +      sw->setConnectHint(device.empty() ? "Press L3 or pick this console in Spotify"
+          +                                         : "Press L3 or play on \"" + device + "\"");
+                 spotifyMeta = {&sw->spotifyMeta()};
+                 filesThread = std::thread([&] { files->run(pipe, g_running); });
+               }
+          @@ -306,7 +310,7 @@ int main(int argc, char** argv) {
+               sr::Controllable* spotify = &net;
+               if (!cfg.soloistWs.empty()) {
+                 // Soloist on this console: audio arrives on the net port, everything else via its API
+          -      link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, cfg.caBundle, spotifyMeta);
+          +      link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, cfg.caBundle, spotifyMeta, cfg.autoConnect);
+                 spotify = link.get();
+                 sr::logf("soloist: using its API at %s for track info and controls", cfg.soloistWs.c_str());
+               }
+          @@ -338,6 +342,10 @@ int main(int argc, char** argv) {
                } else {
                  target = spotify;
                }
@@ -1755,7 +1838,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..e74b358 100644
+          index 0389891..e70842d 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -12,6 +12,7 @@
@@ -1971,6 +2054,15 @@ jobs:
              }
              if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
              tkWhy_ = tk_->why();
+          @@ -484,7 +585,7 @@ void NativeSink::pollInput(double now) {
+             }
+             const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), open, held);
+             if (e == TriggerGesture::Event::None) return;
+          -  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next input"};
+          +  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next input", "L3: connect Spotify"};
+             logf("native: wheel %s", kName[int(e)]);
+             {
+               std::lock_guard<std::mutex> l(inputMu_);
           @@ -516,8 +617,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
            
            void NativeSink::uninstall() {
@@ -2303,11 +2395,311 @@ jobs:
              std::shared_ptr<const std::vector<uint8_t>> art_;    // guarded by artMu_ (null = the station's own icon)
              std::atomic<uint64_t> artGen_{0};
              uint64_t iconGen_ = 0;
+          diff --git a/src/sink/sinks.hpp b/src/sink/sinks.hpp
+          index f44b887..430205e 100644
+          --- a/src/sink/sinks.hpp
+          +++ b/src/sink/sinks.hpp
+          @@ -37,6 +37,10 @@ class MetadataSink {
+             virtual void onCoverArt(const std::vector<uint8_t>& rgba) { (void)rgba; }
+             // The source's connection (Soloist); sources without one never call it (= Ready).
+             virtual void onLink(SourceLink link) { (void)link; }
+          +  // Spotify Connect device state from Soloist (logged in / active device / name).
+          +  virtual void onDeviceState(bool active, bool loggedIn, const std::string& deviceName) {
+          +    (void)active, (void)loggedIn, (void)deviceName;
+          +  }
+           };
+           
+           // Streams raw s16le stereo over TCP at real-time pace — emulates a game that
+          diff --git a/src/source/controllable.hpp b/src/source/controllable.hpp
+          index 8943841..922568b 100644
+          --- a/src/source/controllable.hpp
+          +++ b/src/source/controllable.hpp
+          @@ -9,5 +9,7 @@ class Controllable {
+             virtual void next() {}
+             virtual void previous() {}
+             virtual void setPaused(bool) {}
+          +  // Make the Spotify Connect device active again (Soloist's "activate"; no-op for others).
+          +  virtual void activateDevice() {}
+           };
+           }  // namespace sr
+          diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
+          index f5efbf9..d866a20 100644
+          --- a/src/source/soloist_link.cpp
+          +++ b/src/source/soloist_link.cpp
+          @@ -4,6 +4,7 @@
+           
+           #include <arpa/inet.h>
+           #include <fcntl.h>
+          +#include <signal.h>
+           #include <netinet/in.h>
+           #include <netinet/tcp.h>
+           #include <poll.h>
+          @@ -13,6 +14,7 @@
+           #include <algorithm>
+           #include <chrono>
+           #include <cerrno>
+          +#include <cstdio>
+           #include <cstring>
+           #include <random>
+           
+          @@ -32,6 +34,12 @@ using net::rnd32;
+           using net::sendAll;
+           using net::tcpConnect;
+           
+          +uint64_t nowMs() {
+          +  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+          +                      std::chrono::steady_clock::now().time_since_epoch())
+          +                      .count());
+          +}
+          +
+           // ---- minimal WebSocket client (RFC 6455): text frames, ping/pong, close ----
+           bool wsSend(int fd, uint8_t op, const std::string& payload) {
+             std::vector<uint8_t> f;
+          @@ -80,8 +88,8 @@ std::string nameOf(const json& e) {
+           }  // namespace
+           
+           SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle,
+          -                         std::vector<MetadataSink*> meta)
+          -    : dns_(std::move(dnsServer)), meta_(std::move(meta)) {
+          +                         std::vector<MetadataSink*> meta, bool autoConnect)
+          +    : dns_(std::move(dnsServer)), meta_(std::move(meta)), autoConnect_(autoConnect) {
+             covers_->meta = meta_;
+             if (!caBundle.empty() && access(caBundle.c_str(), R_OK) == 0) ca_ = std::move(caBundle);
+             else logf("soloist: no CA bundle at %s: album art over plain HTTP", caBundle.c_str());
+          @@ -89,6 +97,7 @@ SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::str
+             host_ = wsHostPort.substr(0, c);
+             if (c != std::string::npos) port_ = uint16_t(std::atoi(wsHostPort.c_str() + c + 1));
+             thread_ = std::thread(&SoloistLink::run, this);
+          +  healthThread_ = std::thread(&SoloistLink::healthLoop, this);
+           }
+           
+           SoloistLink::~SoloistLink() {
+          @@ -102,6 +111,7 @@ SoloistLink::~SoloistLink() {
+               if (fd_ >= 0) shutdown(fd_, SHUT_RDWR);
+             }
+             if (thread_.joinable()) thread_.join();
+          +  if (healthThread_.joinable()) healthThread_.join();
+           }
+           
+           void SoloistLink::command(const char* name) {
+          @@ -111,6 +121,70 @@ void SoloistLink::command(const char* name) {
+             wsSend(fd_, 1, std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
+           }
+           
+          +void SoloistLink::activateDevice() {
+          +  wantActive_.store(true);
+          +  command("activate");
+          +}
+          +
+          +void SoloistLink::updateDevice(bool active, bool loggedIn, const std::string& name) {
+          +  if (!name.empty()) deviceName_ = name;
+          +  const bool changed = !deviceKnown_ || active != active_.load() || loggedIn != loggedIn_.load() ||
+          +                       deviceName_ != lastNotifiedName_;
+          +  deviceKnown_ = true;
+          +  active_.store(active), loggedIn_.store(loggedIn), lastNotifiedName_ = deviceName_;
+          +  if (!changed) return;
+          +  logf("soloist: Connect device %s%s%s", active ? "active" : "inactive", deviceName_.empty() ? "" : ": ",
+          +       active ? deviceName_.c_str() : (loggedIn ? "" : " (signed out)"));
+          +  if (!active && !loggedIn) logf("soloist: not signed in to Spotify");
+          +  for (auto* m : meta_) m->onDeviceState(active, loggedIn, deviceName_);
+          +  if (active) wantActive_.store(true);
+          +}
+          +
+          +void SoloistLink::restartUnresponsive() {
+          +  int pid = 0;
+          +  if (FILE* f = std::fopen("/data/soloist/slx.pid", "r")) {
+          +    if (std::fscanf(f, "%d", &pid) != 1) pid = 0;
+          +    std::fclose(f);
+          +  }
+          +  if (pid <= 0) {
+          +    logf("soloist: unresponsive for >10 s but no slx.pid: cannot restart Soloist");
+          +    return;
+          +  }
+          +  logf("soloist: unresponsive for >10 s: restarting slx (pid %d)", pid);
+          +  if (kill(pid, SIGKILL) != 0) logf("soloist: restart: kill(%d) failed: %s", pid, std::strerror(errno));
+          +}
+          +
+          +void SoloistLink::healthLoop() {
+          +  while (running_) {
+          +    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          +    if (!running_) break;
+          +    const uint64_t now = nowMs();
+          +    int fd = -1;
+          +    {
+          +      std::lock_guard<std::mutex> lk(wsMx_);
+          +      fd = fd_;
+          +      if (fd >= 0) {
+          +        if (now >= nextPingMs_) {
+          +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"get_auth_state\"}");
+          +          nextPingMs_ = now + 2000;
+          +        }
+          +        if (loggedIn_.load() && !active_.load() && (autoConnect_ || wantActive_.load()) && now >= nextActivateMs_) {
+          +          logf("soloist: device inactive: asking Spotify to activate this console");
+          +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"activate\"}");
+          +          nextActivateMs_ = now + 5000;
+          +        }
+          +      }
+          +    }
+          +    if (fd >= 0) {
+          +      const uint64_t lr = lastRxMs_.load();
+          +      if (lr && now > lr && now - lr > 10000 && (lastKillMs_ == 0 || now - lastKillMs_ > 15000)) {
+          +        lastKillMs_ = now;
+          +        restartUnresponsive();
+          +      }
+          +    }
+          +  }
+          +}
+          +
+           void SoloistLink::fetchCover(std::string url) {
+             if (url.empty() || url == lastCover_) return;
+             if (dns_.empty()) {
+          @@ -159,14 +233,19 @@ void SoloistLink::handle(const std::string& text) {
+             if (type == "auth_state") {
+               const bool in = m.value("logged_in", false);
+               setLink(in ? SourceLink::Ready : SourceLink::SignedOut);
+          +    updateDevice(in && m.value("is_active", false), in, m.value("device_name", deviceName_));
+               if (in) {
+                 std::lock_guard<std::mutex> lk(wsMx_);
+                 if (fd_ >= 0) wsSend(fd_, 1, "{\"type\":\"command\",\"command\":\"get_state\"}");
+               }
+             }
+          +  if (type == "device_changed")
+          +    updateDevice(m.value("is_active", active_.load()), loggedIn_.load(), m.value("device_name", deviceName_));
+             if (type == "error") logf("soloist: error %s", m.value("message", "").c_str());
+           
+             const json& st = m.contains("state") && m["state"].is_object() ? m["state"] : m;
+          +  if (st.contains("is_active") && st["is_active"].is_boolean())
+          +    updateDevice(st["is_active"].get<bool>(), loggedIn_.load(), deviceName_);
+             if (st.contains("item") && st["item"].is_object()) {
+               const json& item = st["item"];
+               const json deco = item.contains("decorations") && item["decorations"].is_object() ? item["decorations"] : json::object();
+          @@ -272,6 +351,7 @@ void SoloistLink::run() {
+               }
+               logf("soloist: connected to %s:%u", host_.c_str(), port_);
+               lastFail = 0;
+          +    lastRxMs_.store(nowMs());
+               setLink(SourceLink::Ready);  // (an auth_state saying otherwise follows)
+               std::string msg;
+               while (running_) {
+          @@ -296,6 +376,7 @@ void SoloistLink::run() {
+                 if (h[1] & 0x80)
+                   for (size_t i = 0; i < data.size(); ++i) data[i] = char(uint8_t(data[i]) ^ mk[i % 4]);
+                 const uint8_t op = h[0] & 0x0f;
+          +      lastRxMs_.store(nowMs());
+                 if (op == 8) break;
+                 if (op == 9) {
+                   std::lock_guard<std::mutex> lk(wsMx_);
+          @@ -318,6 +399,7 @@ void SoloistLink::run() {
+                 std::lock_guard<std::mutex> lk(wsMx_);
+                 fd_ = -1;
+               }
+          +    lastRxMs_.store(0);
+               close(fd);
+               logf("soloist: disconnected; retrying");
+               lastStatus_.clear();  // its status is asked for again on the next connection
+          diff --git a/src/source/soloist_link.hpp b/src/source/soloist_link.hpp
+          index bd47ffb..73d31fd 100644
+          --- a/src/source/soloist_link.hpp
+          +++ b/src/source/soloist_link.hpp
+          @@ -4,7 +4,10 @@
+           // SoloistLink: talks to Spotify Soloist's local WebSocket API (soloist --ws ADDR:PORT)
+           // when Soloist runs on the same console (port/slx):
+           //   - follows playback_state / track_changed -> wheel label (title, artist) + cover art
+          -//   - turns the wheel's controls into Soloist commands (skip_next, skip_prev, pause, play)
+          +//   - turns the wheel's controls into Soloist commands (skip_next, skip_prev, pause, play, activate)
+          +//   - tracks the Spotify Connect device state; re-activates when configured / after L3, pings
+          +//     Soloist for liveness and restarts the hung slx loader (killing it leaves its pid file, so
+          +//     radio305.elf's watchdog starts it again)
+           // Covers come from i.scdn.co over HTTPS when a CA bundle is readable (else plain HTTP); names
+           // are resolved with a tiny DNS client against `dns` (the payload sandbox has no resolver).
+           #include <atomic>
+          @@ -24,12 +27,14 @@ class SoloistLink final : public Controllable {
+             static constexpr size_t kMaxMessage = 4u << 20;  // one WebSocket message (Soloist's states are ~10 KB)
+             static constexpr double kOfflineAfterS = 45;     // unreachable this long: Offline (before: Connecting)
+           
+          -  SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle, std::vector<MetadataSink*> meta);
+          +  SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle, std::vector<MetadataSink*> meta,
+          +              bool autoConnect = true);
+             ~SoloistLink() override;
+           
+             void next() override { command("skip_next"); }
+             void previous() override { command("skip_prev"); }
+             void setPaused(bool p) override { command(p ? "pause" : "play"); }
+          +  void activateDevice() override;  // ask Soloist to become the active Spotify Connect device
+           
+            private:
+             void run();
+          @@ -37,15 +42,24 @@ class SoloistLink final : public Controllable {
+             void command(const char* name);
+             void fetchCover(std::string url);
+             void setLink(SourceLink l);  // to the sinks, on change
+          +  void updateDevice(bool active, bool loggedIn, const std::string& name);
+          +  void healthLoop();
+          +  void restartUnresponsive();
+           
+             std::string host_;
+             uint16_t port_ = 9090;
+             std::string dns_, ca_;
+             std::vector<MetadataSink*> meta_;
+          -  std::thread thread_;
+          +  std::thread thread_, healthThread_;
+             std::atomic<bool> running_{true};
+             std::mutex wsMx_;
+             int fd_ = -1;  // guarded by wsMx_ for writes
+          +  bool autoConnect_ = true;
+          +  bool deviceKnown_ = false;
+          +  std::atomic<bool> loggedIn_{false}, active_{false}, wantActive_{false};
+          +  std::atomic<uint64_t> lastRxMs_{0};
+          +  std::string deviceName_, lastNotifiedName_;
+          +  uint64_t nextPingMs_ = 0, nextActivateMs_ = 0, lastKillMs_ = 0;  // health thread only
+             std::string lastKey_, lastStatus_, lastCover_;
+             SourceLink link_ = SourceLink::Ready;  // run() thread; starts at Connecting
+             // Cover downloads run detached (a dead network can hold one for ~30 s, which must not hold up a
           diff --git a/src/source/station_switch.cpp b/src/source/station_switch.cpp
-          index d182005..4199b7d 100644
+          index d182005..2fc9d0c 100644
           --- a/src/source/station_switch.cpp
           +++ b/src/source/station_switch.cpp
-          @@ -254,4 +254,24 @@ void StationSwitch::setPaused(bool p) {
+          @@ -90,6 +90,16 @@ void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
+             s_.link_ = link;
+             if (s_.lib_.folders()[size_t(s_.cur_)].spotify) s_.showSpotify(false);
+           }
+          +void StationSwitch::SpotifyMeta::onDeviceState(bool active, bool loggedIn, const std::string& name) {
+          +  std::lock_guard<std::mutex> lk(s_.mx_);
+          +  s_.deviceState(active, loggedIn, name);
+          +}
+          +void StationSwitch::deviceState(bool active, bool loggedIn, const std::string& name) {
+          +  const bool changed = !deviceKnown_ || active != deviceActive_ || loggedIn != loggedIn_ || name != deviceName_;
+          +  deviceActive_ = active, loggedIn_ = loggedIn, deviceKnown_ = true;
+          +  if (!name.empty()) deviceName_ = name;
+          +  if (changed && lib_.folders()[size_t(cur_)].spotify) showSpotify(false);
+          +}
+           void StationSwitch::SpotifyMeta::onCoverArt(const std::vector<uint8_t>& rgba) {
+             std::lock_guard<std::mutex> lk(s_.mx_);
+             s_.spotifyCover_ = rgba;
+          @@ -121,7 +131,9 @@ void StationSwitch::showSpotify(bool force) {
+                 np.title = "Not signed in", np.artist = "Pair it again from the Spotify app";
+                 break;
+               case SourceLink::Ready:
+          -      if (haveSpotifyNp_ && !spotifyNp_.title.empty()) {
+          +      if (deviceKnown_ && loggedIn_ && !deviceActive_) {
+          +        np.title = "Not active on Spotify", np.artist = "Press L3 to connect";
+          +      } else if (haveSpotifyNp_ && !spotifyNp_.title.empty()) {
+                   np = spotifyNp_, song = true;
+                   if (!spotifyPlaying_) name += " (paused)";
+                 } else {
+          @@ -228,6 +240,11 @@ void StationSwitch::nextFolder() {
+             else logf("radio: L2+R2: no other channel to switch to");
+           }
+           
+          +void StationSwitch::activateDevice() {
+          +  std::lock_guard<std::mutex> lk(mx_);
+          +  if (spotify_) spotify_->activateDevice();
+          +}
+          +
+           void StationSwitch::next() {
+             std::lock_guard<std::mutex> lk(mx_);
+             if (lib_.folders()[size_t(cur_)].spotify) {
+          @@ -254,4 +271,24 @@ void StationSwitch::setPaused(bool p) {
              }
            }
            
@@ -2333,19 +2725,35 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/source/station_switch.hpp b/src/source/station_switch.hpp
-          index 92c1a6f..efa5279 100644
+          index 92c1a6f..79f65d0 100644
           --- a/src/source/station_switch.hpp
           +++ b/src/source/station_switch.hpp
-          @@ -73,6 +73,8 @@ class StationSwitch final : public Controllable {
+          @@ -73,6 +73,9 @@ class StationSwitch final : public Controllable {
              void next() override;
              void previous() override;
              void setPaused(bool p) override;
+          +  void activateDevice() override;  // make Soloist the active Spotify Connect device again
           +  // Game pause/menu (game clock stopped): pause Spotify while the game is paused, resume when it runs again.
           +  void setGamePaused(bool p);
            
             private:
              class SpotifyMeta final : public MetadataSink {
-          @@ -105,6 +107,8 @@ class StationSwitch final : public Controllable {
+          @@ -82,12 +85,14 @@ class StationSwitch final : public Controllable {
+               void onPlaybackState(bool playing) override;
+               void onCoverArt(const std::vector<uint8_t>& rgba) override;
+               void onLink(SourceLink link) override;
+          +    void onDeviceState(bool active, bool loggedIn, const std::string& name) override;
+           
+              private:
+               StationSwitch& s_;
+             };
+             void enter(int k, bool announce);
+             void showSpotify(bool force);  // mx_ held, the Spotify input on
+          +  void deviceState(bool active, bool loggedIn, const std::string& name);
+             void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
+           
+             const MusicLibrary& lib_;
+          @@ -105,13 +110,17 @@ class StationSwitch final : public Controllable {
              Controllable* spotify_ = nullptr;
              std::atomic<bool>* netMuted_ = nullptr;
              bool userPaused_ = false;      // setPaused(true)
@@ -2354,6 +2762,16 @@ jobs:
              bool spotifyPlaying_ = false;  // Soloist's last playback_state
              bool resumeSpotify_ = false;   // we paused it when leaving folder 0
              bool haveSpotifyNp_ = false;
+             NowPlaying spotifyNp_;
+             std::vector<uint8_t> spotifyCover_;
+             SourceLink link_ = SourceLink::Ready;  // sources without a link (the PC bridge) never change it
+          -  std::string connectHint_ = "Pick this console in Spotify";
+          +  bool deviceActive_ = true, loggedIn_ = true, deviceKnown_ = false;  // Spotify Connect device state (Soloist)
+          +  std::string deviceName_;
+          +  std::string connectHint_ = "Press L3 or pick this console in Spotify";
+             std::string shownName_, shownText_;    // what showSpotify last sent (sent again only on a change)
+             int shownPic_ = 0;                     // 0 none yet, 1 the idle picture, 2 album art
+           
           diff --git a/tests/bc7_test.cpp b/tests/bc7_test.cpp
           index f83f8e6..03427ca 100644
           --- a/tests/bc7_test.cpp
@@ -2696,6 +3114,42 @@ jobs:
              }
              std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
              return g_fail ? 1 : 0;
+          diff --git a/tests/trigger_gesture_test.cpp b/tests/trigger_gesture_test.cpp
+          index 5fb4391..cb2eb52 100644
+          --- a/tests/trigger_gesture_test.cpp
+          +++ b/tests/trigger_gesture_test.cpp
+          @@ -13,7 +13,7 @@ static int g_fail = 0;
+           #define CHECK(c) \
+             do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
+           
+          -constexpr uint32_t L2 = TriggerGesture::kL2, R2 = TriggerGesture::kR2;
+          +constexpr uint32_t L2 = TriggerGesture::kL2, R2 = TriggerGesture::kR2, L3 = TriggerGesture::kL3;
+           
+           // Feeds `held` every 10 ms (the sink's poll with the wheel open) for `ms`; returns the last event that fired (None if none) and
+           // counts them in *n.
+          @@ -105,6 +105,22 @@ int main() {
+               run(g, t, 60, true, L2, &n);
+               CHECK(run(g, t, 50, true, 0, &n) == E::Previous && n == 4);
+             }
+          +  {  // L3 click = connect/reconnect Spotify; fires on press, held when the wheel opens is ignored
+          +    TriggerGesture g;
+          +    run(g, t, 100, true, 0);
+          +    int n = 0;
+          +    run(g, t, 50, true, L3, &n);
+          +    CHECK(n == 1 && run(g, t, 100, true, L3, &n) == E::None && n == 1);  // held: no repeat
+          +    run(g, t, 100, true, 0, &n);
+          +    run(g, t, 50, true, L3, &n);
+          +    CHECK(n == 2);
+          +    run(g, t, 100, true, 0, &n);
+          +    TriggerGesture g2;
+          +    run(g2, t, 200, false, L3);
+          +    run(g2, t, 200, true, L3, &n);  // already held when the wheel opens
+          +    run(g2, t, 100, true, 0, &n);
+          +    CHECK(n == 2);
+          +  }
+             std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
+             return g_fail ? 1 : 0;
+           }
           RADIO_FULL_PATCH
           git apply --check "$RUNNER_TEMP/ppsa01547-full.patch"
           git apply "$RUNNER_TEMP/ppsa01547-full.patch"
