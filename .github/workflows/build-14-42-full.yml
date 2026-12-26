@@ -632,7 +632,7 @@ jobs:
              fit(netPort, 1, 65535, "net_port");
              in_addr addr{};
           diff --git a/src/config.hpp b/src/config.hpp
-          index 1f7d29f..dc3959c 100644
+          index 1f7d29f..ac2a95c 100644
           --- a/src/config.hpp
           +++ b/src/config.hpp
           @@ -31,6 +31,7 @@
@@ -650,7 +650,7 @@ jobs:
           +//   hide_song=1               1 = hide the game's own song/artist line on our station (data-only:
           +//                             zeroes the station stream's text marker ids; no code touched)
           +//   auto_connect=1            1 = ask Soloist to make this console the active Spotify Connect
-          +//                             device when it isn't (and again after Soloist reconnects); 0 = only L3
+          +//                             device when it isn't (and again after Soloist reconnects); 0 = only Square (and L3)
            //
            // Album art and network
            //   dns=192.0.2.1             DNS server for cover downloads (the payload has no resolver of its
@@ -1712,7 +1712,7 @@ jobs:
              if (s_.unlocked) {
                Mgr g;
           diff --git a/src/game/trigger_gesture.hpp b/src/game/trigger_gesture.hpp
-          index 73cbcb2..9552521 100644
+          index 73cbcb2..1caa85f 100644
           --- a/src/game/trigger_gesture.hpp
           +++ b/src/game/trigger_gesture.hpp
           @@ -1,7 +1,8 @@
@@ -1720,51 +1720,57 @@ jobs:
            // Copyright (C) 2026 ZackBeal
            #pragma once
           -// Wheel triggers for our station: L2 = previous, R2 = next, L2 + R2 together = next input.
-          +// Wheel triggers for our station: L2 = previous, R2 = next, L2 + R2 together = next input,
-          +// L3 click = connect / reconnect Spotify Connect (Soloist "activate").
+          +// Wheel buttons for our station: L2 = previous, R2 = next, L2 + R2 together = next input,
+          +// Triangle = play/pause, Square = connect/reconnect Spotify Connect (Soloist "activate").
            //
            // A gesture starts with a trigger pressed while the radio wheel is open on our station (a
            // trigger already held when the wheel opens, e.g. the gas in a car, never starts one). It
-          @@ -17,8 +18,8 @@ namespace sr {
+          @@ -17,8 +18,9 @@ namespace sr {
            
            class TriggerGesture {
             public:
           -  enum class Event { None, Previous, Next, NextChannel };
           -  static constexpr uint32_t kL2 = 0x1, kR2 = 0x2;  // pad held word bits (live-measured)
-          +  enum class Event { None, Previous, Next, NextChannel, Connect };
-          +  static constexpr uint32_t kL2 = 0x1, kR2 = 0x2, kL3 = 0x200;  // pad held word bits (live-measured)
+          +  enum class Event { None, Previous, Next, NextChannel, PlayPause, Connect };
+          +  static constexpr uint32_t kL2 = 0x1, kR2 = 0x2;            // pad held word bits (live-measured)
+          +  static constexpr uint32_t kTriangle = 0x10, kSquare = 0x80; // face buttons (GTA pad held word)
              static constexpr int64_t kReleaseMs = 35, kMaxHoldMs = 1500;
            
              // One poll: the time, whether the wheel is open on our station, the pad's held word. The
-          @@ -26,7 +27,8 @@ class TriggerGesture {
+          @@ -26,7 +28,8 @@ class TriggerGesture {
              // open counts as held before (not a press).
              Event feed(int64_t nowMs, bool wheelOnOurs, uint32_t held) {
                const uint32_t t = held & (kL2 | kR2);
           -    if (wheelOnOurs && !wasOpen_) last_ = t;
-          +    const bool l3 = (held & kL3) != 0;
-          +    if (wheelOnOurs && !wasOpen_) last_ = t, l3Last_ = l3;
+          +    const uint32_t face = held & (kTriangle | kSquare);
+          +    if (wheelOnOurs && !wasOpen_) last_ = t, faceLast_ = face;
                wasOpen_ = wheelOnOurs;
                Event ev = Event::None;
                if (blocked_) {  // after a dropped long hold: nothing until both triggers are up
-          @@ -46,13 +48,15 @@ class TriggerGesture {
+          @@ -46,6 +49,12 @@ class TriggerGesture {
                    }
                  }
                }
-          +    if (ev == Event::None && l3 && !l3Last_ && wheelOnOurs) ev = Event::Connect;  // L3: on press
-          +    l3Last_ = l3;
+          +    if (ev == Event::None && wheelOnOurs) {
+          +      const uint32_t nf = face & ~faceLast_;
+          +      if (nf & kSquare) ev = Event::Connect;
+          +      else if (nf & kTriangle) ev = Event::PlayPause;
+          +    }
+          +    faceLast_ = face;
                last_ = t;
                return ev;
              }
-             bool active() const { return active_; }
+          @@ -53,7 +62,7 @@ class TriggerGesture {
            
             private:
-          -  bool active_ = false, blocked_ = false, wasOpen_ = false;
-          +  bool active_ = false, blocked_ = false, wasOpen_ = false, l3Last_ = false;
-             uint32_t mask_ = 0, last_ = 0;
+             bool active_ = false, blocked_ = false, wasOpen_ = false;
+          -  uint32_t mask_ = 0, last_ = 0;
+          +  uint32_t mask_ = 0, last_ = 0, faceLast_ = 0;
              int64_t start_ = 0, upSince_ = -1;
            };
+           
           diff --git a/src/main.cpp b/src/main.cpp
-          index 8318b40..58ea131 100644
+          index 8318b40..6f2b2f6 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
           @@ -180,15 +180,17 @@ int main(int argc, char** argv) {
@@ -1787,25 +1793,26 @@ jobs:
                native->setStationHash(cfg.radioStation);
                native->setHint(cfg.wheelHint);
                native->setIcon(cfg.wheelIcon);
-          @@ -205,6 +207,7 @@ int main(int argc, char** argv) {
+          @@ -205,6 +207,8 @@ int main(int argc, char** argv) {
                  if (!t) return;
                  if (e == sr::TriggerGesture::Event::Next) t->next();
                  else if (e == sr::TriggerGesture::Event::Previous) t->previous();
+          +      else if (e == sr::TriggerGesture::Event::PlayPause) t->togglePlayPause();
           +      else if (e == sr::TriggerGesture::Event::Connect) t->activateDevice();
                });
                sr::logf("native: volume %d, boost %+.1f dB (limited); station %08x", cfg.volume, cfg.boostDb, cfg.radioStation);
              } else if (cfg.sink == "tcp") {
-          @@ -297,7 +300,8 @@ int main(int argc, char** argv) {
+          @@ -297,7 +301,8 @@ int main(int argc, char** argv) {
                  sw = std::make_unique<sr::StationSwitch>(*lib, *files, pipe, meta, std::move(show),
                                                           sr::StationSwitch::Gains{cfg.boostDb, cfg.musicBoostDb}, coverPath);
                  const std::string device = soloistDeviceName();
           -      sw->setConnectHint(device.empty() ? "Pick this console in Spotify" : "In Spotify, play on \"" + device + "\"");
-          +      sw->setConnectHint(device.empty() ? "Press L3 or pick this console in Spotify"
+          +      sw->setConnectHint(device.empty() ? "Press Square or pick this console in Spotify"
           +                                         : "Press L3 or play on \"" + device + "\"");
                  spotifyMeta = {&sw->spotifyMeta()};
                  filesThread = std::thread([&] { files->run(pipe, g_running); });
                }
-          @@ -306,7 +310,7 @@ int main(int argc, char** argv) {
+          @@ -306,7 +311,7 @@ int main(int argc, char** argv) {
                sr::Controllable* spotify = &net;
                if (!cfg.soloistWs.empty()) {
                  // Soloist on this console: audio arrives on the net port, everything else via its API
@@ -1814,7 +1821,7 @@ jobs:
                  spotify = link.get();
                  sr::logf("soloist: using its API at %s for track info and controls", cfg.soloistWs.c_str());
                }
-          @@ -338,6 +342,10 @@ int main(int argc, char** argv) {
+          @@ -338,6 +343,10 @@ int main(int argc, char** argv) {
                } else {
                  target = spotify;
                }
@@ -1838,7 +1845,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..e70842d 100644
+          index 0389891..2e6c884 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -12,6 +12,7 @@
@@ -2054,16 +2061,17 @@ jobs:
              }
              if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
              tkWhy_ = tk_->why();
-          @@ -484,7 +585,7 @@ void NativeSink::pollInput(double now) {
+          @@ -484,7 +585,8 @@ void NativeSink::pollInput(double now) {
              }
              const TriggerGesture::Event e = gesture_.feed(int64_t(now * 1000), open, held);
              if (e == TriggerGesture::Event::None) return;
           -  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next input"};
-          +  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next input", "L3: connect Spotify"};
+          +  static const char* const kName[] = {"", "L2: previous", "R2: next", "L2+R2: next input", "Triangle: play/pause",
+          +                                     "Square: connect Spotify"};
              logf("native: wheel %s", kName[int(e)]);
              {
                std::lock_guard<std::mutex> l(inputMu_);
-          @@ -516,8 +617,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
+          @@ -516,8 +618,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
            
            void NativeSink::uninstall() {
              if (!block_) return;
@@ -2075,7 +2083,7 @@ jobs:
              if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
              tk_.reset();
              if (mem_.attached() && mem_.pid() == pid_) {
-          @@ -546,6 +650,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+          @@ -546,6 +651,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
              return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
            }
            
@@ -2122,7 +2130,7 @@ jobs:
            void NativeSink::step(double now) {
              if (!mem_.attached()) {
                block_ = 0;
-          @@ -560,6 +704,8 @@ void NativeSink::step(double now) {
+          @@ -560,6 +705,8 @@ void NativeSink::step(double now) {
                block_ = 0;
              }
              if (!block_) {
@@ -2131,7 +2139,7 @@ jobs:
                tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
                icon_.reset();
                if (now >= nextTry_) {
-          @@ -609,7 +755,8 @@ void NativeSink::step(double now) {
+          @@ -609,7 +756,8 @@ void NativeSink::step(double now) {
                }
                lastCalls_ = calls, lastTick_ = tick;
              }
@@ -2141,7 +2149,7 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -617,7 +764,7 @@ void NativeSink::step(double now) {
+          @@ -617,7 +765,7 @@ void NativeSink::step(double now) {
                  const uint32_t dt = ms.ticks - statTicks_, dh = ms.hits - statHits_, du = ms.under - statUnder_;
                  const uint32_t dsil = ms.silenced - statSil_, dsw = ms.switches - statSw_;
                  if (statTicks_ && (dsil || dsw))
@@ -2150,7 +2158,7 @@ jobs:
                  statSil_ = ms.silenced, statSw_ = ms.switches;
                  const float lim = leveler_.takeMinLimiter();
                  const int peak = leveler_.takePeak();
-          @@ -644,6 +791,14 @@ void NativeSink::step(double now) {
+          @@ -644,6 +792,14 @@ void NativeSink::step(double now) {
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
@@ -2165,7 +2173,7 @@ jobs:
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +824,17 @@ void NativeSink::step(double now) {
+          @@ -669,6 +825,17 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
@@ -2183,7 +2191,7 @@ jobs:
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
                if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
-          @@ -689,7 +855,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
+          @@ -689,7 +856,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
            void NativeSink::queueArt(const std::vector<uint8_t>& rgba) {
              {
                std::lock_guard<std::mutex> l(artMu_);
@@ -2193,7 +2201,7 @@ jobs:
              }
              artCv_.notify_one();
            }
-          @@ -707,15 +874,42 @@ void NativeSink::stepIcon(double now) {
+          @@ -707,15 +875,42 @@ void NativeSink::stepIcon(double now) {
                iconGen_ = ~0ull, iconWhy_ = nullptr;
              }
              if (iconGen_ != artGen_.load()) {
@@ -2238,7 +2246,7 @@ jobs:
            bool NativeSink::prepare(PcmPipeline& pipe) {
              pipe_ = &pipe;
              scratch_.resize(size_t(kHighWater) * 2);
-          @@ -743,26 +937,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
+          @@ -743,26 +938,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
                  }
                });
              if (takeover_ && iconOn_)
@@ -2289,7 +2297,7 @@ jobs:
                });
              thread_ = std::thread([this] {
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 2d9cdbb..3511f82 100644
+          index 2d9cdbb..308dbf7 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
           @@ -34,6 +34,7 @@
@@ -2329,7 +2337,7 @@ jobs:
              void setStationHash(uint32_t h) { hash_ = h; }
              void setChannel(const std::string& name);  // first line of the station's name ("Spotify")
              // MetadataSink: the song shown under the channel name (takeover only).
-          @@ -86,6 +93,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -86,12 +93,17 @@ class NativeSink final : public PcmSink, public MetadataSink {
              // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
              // (TriggerGesture). The handler runs on its own thread, never on the audio one.
              void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
@@ -2338,7 +2346,19 @@ jobs:
              // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
              void setHint(bool on) { hint_ = on; ++textGen_; }
              // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
-          @@ -180,6 +189,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          -  static constexpr const char* kHintSkip = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip";
+          -  static constexpr const char* kHintInputs = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Both: Input";
+          -  static constexpr const char* kHintInputOnly = "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Both: Input";  // nothing to skip
+          +  static constexpr const char* kHintSkip =
+          +      "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Triangle Play/Pause   Square Connect";
+          +  static constexpr const char* kHintInputs =
+          +      "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   Both: Input   Triangle Play/Pause   Square Connect";
+          +  static constexpr const char* kHintInputOnly =
+          +      "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Both: Input   Triangle Play/Pause   Square Connect";  // nothing to skip
+             // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
+             // picked up within a second, shown at once in an open wheel (live label).
+             static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
+          @@ -180,6 +192,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              BlockMapper mapper_;
              std::vector<SigTable> tables_;
              bool allowUnchecked_;
@@ -2346,7 +2366,7 @@ jobs:
              SigValues sigs_;           // the chosen table
              std::string sigsOrigin_;   // its origin; empty until chosen
              bool sigsRefused_ = false; // no table fits this game: never install
-          @@ -193,6 +203,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -193,6 +206,9 @@ class NativeSink final : public PcmSink, public MetadataSink {
              uint32_t hash_ = kStationHash;
              bool takeover_ = false;
              bool songLineOn_ = false;
@@ -2356,7 +2376,7 @@ jobs:
              SongLineAddrs songLineAddrs_;
              std::unique_ptr<StationTakeover> tk_;
              std::atomic<StationTakeover::Status> tkStatus_{StationTakeover::Status::Waiting};
-          @@ -208,6 +221,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -208,6 +224,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
              double nextPoll_ = 0;
              bool wasOpen_ = false;
              std::function<void(TriggerGesture::Event)> onInput_;
@@ -2370,7 +2390,7 @@ jobs:
              std::atomic<bool> hint_{true};
              void checkHintFile(double now);
              std::string hintOverride_[2];  // guarded by textMu_
-          @@ -215,17 +235,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -215,17 +238,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
              long long hintStamp_ = -1;
              WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
              std::unique_ptr<WheelRefresh> wr_;
@@ -2411,19 +2431,20 @@ jobs:
            
            // Streams raw s16le stereo over TCP at real-time pace — emulates a game that
           diff --git a/src/source/controllable.hpp b/src/source/controllable.hpp
-          index 8943841..922568b 100644
+          index 8943841..a718e96 100644
           --- a/src/source/controllable.hpp
           +++ b/src/source/controllable.hpp
-          @@ -9,5 +9,7 @@ class Controllable {
+          @@ -9,5 +9,8 @@ class Controllable {
              virtual void next() {}
              virtual void previous() {}
              virtual void setPaused(bool) {}
           +  // Make the Spotify Connect device active again (Soloist's "activate"; no-op for others).
           +  virtual void activateDevice() {}
+          +  virtual void togglePlayPause() {}
            };
            }  // namespace sr
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
-          index f5efbf9..d9feae0 100644
+          index f5efbf9..2d60c25 100644
           --- a/src/source/soloist_link.cpp
           +++ b/src/source/soloist_link.cpp
           @@ -4,6 +4,7 @@
@@ -2482,7 +2503,7 @@ jobs:
            }
            
            void SoloistLink::command(const char* name) {
-          @@ -111,6 +121,77 @@ void SoloistLink::command(const char* name) {
+          @@ -111,6 +121,87 @@ void SoloistLink::command(const char* name) {
              wsSend(fd_, 1, std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
            }
            
@@ -2490,6 +2511,16 @@ jobs:
           +  wantActive_.store(true);
           +  wantPlay_.store(true);  // if Spotify is paused, play once the device is active
           +  command("activate");
+          +}
+          +
+          +void SoloistLink::togglePlayPause() {
+          +  if (playing_.load()) {
+          +    wantPlay_.store(false);
+          +    command("pause");
+          +  } else {
+          +    wantPlay_.store(true);
+          +    command("play");
+          +  }
           +}
           +
           +void SoloistLink::updateDevice(bool active, bool loggedIn, const std::string& name) {
@@ -2560,7 +2591,7 @@ jobs:
            void SoloistLink::fetchCover(std::string url) {
              if (url.empty() || url == lastCover_) return;
              if (dns_.empty()) {
-          @@ -159,14 +240,19 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -159,14 +250,19 @@ void SoloistLink::handle(const std::string& text) {
              if (type == "auth_state") {
                const bool in = m.value("logged_in", false);
                setLink(in ? SourceLink::Ready : SourceLink::SignedOut);
@@ -2580,7 +2611,7 @@ jobs:
              if (st.contains("item") && st["item"].is_object()) {
                const json& item = st["item"];
                const json deco = item.contains("decorations") && item["decorations"].is_object() ? item["decorations"] : json::object();
-          @@ -200,6 +286,11 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -200,6 +296,11 @@ void SoloistLink::handle(const std::string& text) {
                if ((s == "playing" || s == "paused" || s == "idle") && s != lastStatus_) {
                  logf("soloist: status %s", s.c_str());
                  lastStatus_ = s;
@@ -2592,7 +2623,7 @@ jobs:
                  for (auto* sink : meta_) sink->onPlaybackState(s == "playing");
                  if (s == "idle" && !lastKey_.empty()) {  // nothing loaded any more: no stale song on the wheel
                    lastKey_.clear(), lastCover_.clear();  // (the next song brings its cover again)
-          @@ -272,6 +363,7 @@ void SoloistLink::run() {
+          @@ -272,6 +373,7 @@ void SoloistLink::run() {
                }
                logf("soloist: connected to %s:%u", host_.c_str(), port_);
                lastFail = 0;
@@ -2600,7 +2631,7 @@ jobs:
                setLink(SourceLink::Ready);  // (an auth_state saying otherwise follows)
                std::string msg;
                while (running_) {
-          @@ -296,6 +388,7 @@ void SoloistLink::run() {
+          @@ -296,6 +398,7 @@ void SoloistLink::run() {
                  if (h[1] & 0x80)
                    for (size_t i = 0; i < data.size(); ++i) data[i] = char(uint8_t(data[i]) ^ mk[i % 4]);
                  const uint8_t op = h[0] & 0x0f;
@@ -2608,7 +2639,7 @@ jobs:
                  if (op == 8) break;
                  if (op == 9) {
                    std::lock_guard<std::mutex> lk(wsMx_);
-          @@ -318,6 +411,12 @@ void SoloistLink::run() {
+          @@ -318,6 +421,12 @@ void SoloistLink::run() {
                  std::lock_guard<std::mutex> lk(wsMx_);
                  fd_ = -1;
                }
@@ -2622,7 +2653,7 @@ jobs:
                logf("soloist: disconnected; retrying");
                lastStatus_.clear();  // its status is asked for again on the next connection
           diff --git a/src/source/soloist_link.hpp b/src/source/soloist_link.hpp
-          index bd47ffb..7b6152c 100644
+          index bd47ffb..0ca0939 100644
           --- a/src/source/soloist_link.hpp
           +++ b/src/source/soloist_link.hpp
           @@ -4,7 +4,10 @@
@@ -2637,7 +2668,7 @@ jobs:
            // Covers come from i.scdn.co over HTTPS when a CA bundle is readable (else plain HTTP); names
            // are resolved with a tiny DNS client against `dns` (the payload sandbox has no resolver).
            #include <atomic>
-          @@ -24,12 +27,14 @@ class SoloistLink final : public Controllable {
+          @@ -24,12 +27,15 @@ class SoloistLink final : public Controllable {
              static constexpr size_t kMaxMessage = 4u << 20;  // one WebSocket message (Soloist's states are ~10 KB)
              static constexpr double kOfflineAfterS = 45;     // unreachable this long: Offline (before: Connecting)
            
@@ -2650,10 +2681,11 @@ jobs:
              void previous() override { command("skip_prev"); }
              void setPaused(bool p) override { command(p ? "pause" : "play"); }
           +  void activateDevice() override;  // ask Soloist to become the active Spotify Connect device
+          +  void togglePlayPause() override;
            
             private:
              void run();
-          @@ -37,15 +42,25 @@ class SoloistLink final : public Controllable {
+          @@ -37,15 +43,25 @@ class SoloistLink final : public Controllable {
              void command(const char* name);
              void fetchCover(std::string url);
              void setLink(SourceLink l);  // to the sinks, on change
@@ -2681,7 +2713,7 @@ jobs:
              SourceLink link_ = SourceLink::Ready;  // run() thread; starts at Connecting
              // Cover downloads run detached (a dead network can hold one for ~30 s, which must not hold up a
           diff --git a/src/source/station_switch.cpp b/src/source/station_switch.cpp
-          index d182005..2fc9d0c 100644
+          index d182005..fd5cfa0 100644
           --- a/src/source/station_switch.cpp
           +++ b/src/source/station_switch.cpp
           @@ -90,6 +90,16 @@ void StationSwitch::SpotifyMeta::onLink(SourceLink link) {
@@ -2707,12 +2739,12 @@ jobs:
                case SourceLink::Ready:
           -      if (haveSpotifyNp_ && !spotifyNp_.title.empty()) {
           +      if (deviceKnown_ && loggedIn_ && !deviceActive_) {
-          +        np.title = "Not active on Spotify", np.artist = "Press L3 to connect";
+          +        np.title = "Not active on Spotify", np.artist = "Press Square to connect";
           +      } else if (haveSpotifyNp_ && !spotifyNp_.title.empty()) {
                    np = spotifyNp_, song = true;
                    if (!spotifyPlaying_) name += " (paused)";
                  } else {
-          @@ -228,6 +240,11 @@ void StationSwitch::nextFolder() {
+          @@ -228,6 +240,21 @@ void StationSwitch::nextFolder() {
              else logf("radio: L2+R2: no other channel to switch to");
            }
            
@@ -2721,10 +2753,20 @@ jobs:
           +  if (spotify_) spotify_->activateDevice();
           +}
           +
+          +void StationSwitch::togglePlayPause() {
+          +  std::lock_guard<std::mutex> lk(mx_);
+          +  if (lib_.folders()[size_t(cur_)].spotify) {
+          +    if (spotify_) spotify_->togglePlayPause();
+          +  } else {
+          +    userPaused_ = !userPaused_;
+          +    files_.setPaused(userPaused_);
+          +  }
+          +}
+          +
            void StationSwitch::next() {
              std::lock_guard<std::mutex> lk(mx_);
              if (lib_.folders()[size_t(cur_)].spotify) {
-          @@ -254,4 +271,24 @@ void StationSwitch::setPaused(bool p) {
+          @@ -254,4 +281,24 @@ void StationSwitch::setPaused(bool p) {
              }
            }
            
@@ -2750,20 +2792,21 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/source/station_switch.hpp b/src/source/station_switch.hpp
-          index 92c1a6f..79f65d0 100644
+          index 92c1a6f..dfb014f 100644
           --- a/src/source/station_switch.hpp
           +++ b/src/source/station_switch.hpp
-          @@ -73,6 +73,9 @@ class StationSwitch final : public Controllable {
+          @@ -73,6 +73,10 @@ class StationSwitch final : public Controllable {
              void next() override;
              void previous() override;
              void setPaused(bool p) override;
           +  void activateDevice() override;  // make Soloist the active Spotify Connect device again
+          +  void togglePlayPause() override;
           +  // Game pause/menu (game clock stopped): pause Spotify while the game is paused, resume when it runs again.
           +  void setGamePaused(bool p);
            
             private:
              class SpotifyMeta final : public MetadataSink {
-          @@ -82,12 +85,14 @@ class StationSwitch final : public Controllable {
+          @@ -82,12 +86,14 @@ class StationSwitch final : public Controllable {
                void onPlaybackState(bool playing) override;
                void onCoverArt(const std::vector<uint8_t>& rgba) override;
                void onLink(SourceLink link) override;
@@ -2778,7 +2821,7 @@ jobs:
              void runArt();  // the songs' embedded covers, off the audio threads (latest song wins)
            
              const MusicLibrary& lib_;
-          @@ -105,13 +110,17 @@ class StationSwitch final : public Controllable {
+          @@ -105,13 +111,17 @@ class StationSwitch final : public Controllable {
              Controllable* spotify_ = nullptr;
              std::atomic<bool>* netMuted_ = nullptr;
              bool userPaused_ = false;      // setPaused(true)
@@ -2793,7 +2836,7 @@ jobs:
           -  std::string connectHint_ = "Pick this console in Spotify";
           +  bool deviceActive_ = true, loggedIn_ = true, deviceKnown_ = false;  // Spotify Connect device state (Soloist)
           +  std::string deviceName_;
-          +  std::string connectHint_ = "Press L3 or pick this console in Spotify";
+          +  std::string connectHint_ = "Press Square or pick this console in Spotify";
              std::string shownName_, shownText_;    // what showSpotify last sent (sent again only on a change)
              int shownPic_ = 0;                     // 0 none yet, 1 the idle picture, 2 album art
            
@@ -3140,37 +3183,38 @@ jobs:
              std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
              return g_fail ? 1 : 0;
           diff --git a/tests/trigger_gesture_test.cpp b/tests/trigger_gesture_test.cpp
-          index 5fb4391..cb2eb52 100644
+          index 5fb4391..33740c7 100644
           --- a/tests/trigger_gesture_test.cpp
           +++ b/tests/trigger_gesture_test.cpp
-          @@ -13,7 +13,7 @@ static int g_fail = 0;
-           #define CHECK(c) \
+          @@ -14,6 +14,7 @@ static int g_fail = 0;
              do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
            
-          -constexpr uint32_t L2 = TriggerGesture::kL2, R2 = TriggerGesture::kR2;
-          +constexpr uint32_t L2 = TriggerGesture::kL2, R2 = TriggerGesture::kR2, L3 = TriggerGesture::kL3;
+           constexpr uint32_t L2 = TriggerGesture::kL2, R2 = TriggerGesture::kR2;
+          +constexpr uint32_t TRI = TriggerGesture::kTriangle, SQU = TriggerGesture::kSquare;
            
            // Feeds `held` every 10 ms (the sink's poll with the wheel open) for `ms`; returns the last event that fired (None if none) and
            // counts them in *n.
-          @@ -105,6 +105,22 @@ int main() {
+          @@ -105,6 +106,24 @@ int main() {
                run(g, t, 60, true, L2, &n);
                CHECK(run(g, t, 50, true, 0, &n) == E::Previous && n == 4);
              }
-          +  {  // L3 click = connect/reconnect Spotify; fires on press, held when the wheel opens is ignored
+          +  {  // Triangle = play/pause, Square = connect/reconnect; on press; held at open ignored
           +    TriggerGesture g;
           +    run(g, t, 100, true, 0);
           +    int n = 0;
-          +    run(g, t, 50, true, L3, &n);
-          +    CHECK(n == 1 && run(g, t, 100, true, L3, &n) == E::None && n == 1);  // held: no repeat
+          +    run(g, t, 50, true, TRI, &n);
+          +    CHECK(n == 1 && run(g, t, 100, true, TRI, &n) == E::None && n == 1);  // held: no repeat
           +    run(g, t, 100, true, 0, &n);
-          +    run(g, t, 50, true, L3, &n);
+          +    run(g, t, 50, true, SQU, &n);
           +    CHECK(n == 2);
           +    run(g, t, 100, true, 0, &n);
           +    TriggerGesture g2;
-          +    run(g2, t, 200, false, L3);
-          +    run(g2, t, 200, true, L3, &n);  // already held when the wheel opens
+          +    run(g2, t, 200, false, TRI | SQU);
+          +    run(g2, t, 200, true, TRI | SQU, &n);  // already held when the wheel opens
           +    run(g2, t, 100, true, 0, &n);
           +    CHECK(n == 2);
+          +    run(g2, t, 50, true, SQU, &n);
+          +    CHECK(n == 3);
           +  }
              std::printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "ok", g_fail);
              return g_fail ? 1 : 0;
