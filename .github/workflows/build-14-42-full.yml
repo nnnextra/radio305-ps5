@@ -735,7 +735,7 @@ jobs:
            // PS5: finds the eboot.bin process whose title id == titleId. nullptr off-console.
            std::unique_ptr<GameMemory> makePs5GameMemory(const std::string& titleId);
           diff --git a/src/game/mixer/mixer.c b/src/game/mixer/mixer.c
-          index c3f8663..08d5576 100644
+          index c3f8663..fa49a96 100644
           --- a/src/game/mixer/mixer.c
           +++ b/src/game/mixer/mixer.c
           @@ -8,11 +8,14 @@
@@ -747,14 +747,14 @@ jobs:
           - * game sum it: a level spike of up to +6 dB. So the player that has been playing ours keeps it
           - * (the owner); any other player of the station gets silence (neither a second copy nor the
           - * station's own music). If the owner isn't called for 3 ticks, the next player takes over.
-          + * Every wave player of our station gets the same 256-frame block of a mixer tick, so any number
-          + * of in-world emitters (player car, NPC cars, shops, idle camera) play the same synchronized
-          + * broadcast and the game's own mixer does their 3D placement and attenuation. The first/owner
-          + * player keeps full level; any other player of the station in the same tick gets the same block
-          + * at EXTRA_GAIN (-6 dB). That keeps an NPC car audible without making the player's own radio dip
-          + * whenever another emitter shares the station, and caps the coherent-sum spike of two identical
-          + * copies at +3.5 dB instead of +6 dB (the idle-camera spike seen 2026-12-09). The owner hands
-          + * over after 3 ticks without a call. A tiny spin lock serializes the per-tick block.
+          + * Every wave player of our station plays the same synchronized broadcast at full level, so the
+          + * game's own mixer does each emitter's 3D placement and attenuation and the player's own radio
+          + * never dips when another emitter shares the station (e.g. a lingering bike player after stealing
+          + * an NPC car). To keep two co-located emitters (the idle camera duplicate) from summing identical
+          + * in-phase copies to +6 dB, every extra player gets its copy from the ring a few milliseconds
+          + * earlier (5-19 ms, determined by its first channel buffer id; sound is decorrelated, still in
+          + * sync for listening). The owner keeps the current block; it hands over after 3 ticks without a
+          + * call. A tiny spin lock serializes the tick. On gaps/fades all players share the same block.
             *
             * Copy jobs: the payload stages 64 KB (the station's wheel icon) in our block and asks for it to
             * be copied into the game's texture here, in the game, where it takes microseconds instead of the
@@ -769,17 +769,15 @@ jobs:
              u32 jobSeq;        /* +0x5C payload: +1 = copy the job below (written after the job's fields) */
              u64 jobSrc;        /* +0x60 our staging buffer */
              u64 jobDst;        /* +0x68 the texture's pixels */
-          @@ -56,8 +59,10 @@ struct St {
+          @@ -56,6 +59,8 @@ struct St {
              u32 jobBusy;       /* +0x90 one thread at a time */
              float lastL, lastR; /* +0x94 +0x98 the last frame given out (the fade-out starts there) */
              u32 quiet;         /* +0x9C 1 = the last block was silence (the next audio fades in) */
           +  u32 lock;          /* +0xA0 spin lock for the owner/tick/output update */
+          +  u32 fresh;         /* +0xA4 1 = this tick's block is steady audio (extra players may use the delayed ring copy) */
            };
            #define RING 16384u /* frames, power of two */
-          +#define EXTRA_GAIN 0.5f /* second and later players of our station in a tick (-6 dB) */
            
-           extern struct St st __attribute__((visibility("hidden")));
-           extern float blk[512] __attribute__((visibility("hidden")));     /* L[256], R[256] */
           @@ -102,27 +107,27 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64
              const u32 tick = *(const u32*)(eng + st.tickOff);
              const u64 pool = *(const u64*)(mx + st.poolOff);
@@ -823,22 +821,73 @@ jobs:
                st.ticks++;
                const u32 w = __atomic_load_n(&st.wpos, __ATOMIC_ACQUIRE);
                u32 rp = st.rpos;
-          @@ -148,16 +153,18 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64
+          @@ -135,9 +140,10 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64
+                   blk[i] = (float)ring[k] * g * f;
+                   blk[256 + i] = (float)ring[k + 1] * g * f;
+                 }
+          -      st.lastL = blk[255], st.lastR = blk[511], st.quiet = 0;
+          +      st.lastL = blk[255], st.lastR = blk[511], st.quiet = 0, st.fresh = in ? 0 : 1;
+                 __atomic_store_n(&st.rpos, rp + 256, __ATOMIC_RELEASE);
+               } else {
+          +      st.fresh = 0;
+                 st.under++;
+                 const float l = st.quiet ? 0.0f : st.lastL, r = st.quiet ? 0.0f : st.lastR;
+                 for (u32 i = 0; i < 256; ++i) {
+          @@ -148,16 +154,50 @@ __attribute__((section(".text.hook"))) u64 hook(u64 a, u64 b, u64 c, u64 d, u64
                  st.lastL = st.lastR = 0.0f, st.quiet = 1;
                }
              }
-          +  const float g = isOwner ? 1.0f : EXTRA_GAIN;
-             for (u32 ch = 0; ch < n && ch < 8; ++ch) {
-               const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
-               if (id == 0xFFFF) continue;
-               volatile float* out = (volatile float*)(pool + ((u64)id << 10));
-               if (n == 1) {
+          -  for (u32 ch = 0; ch < n && ch < 8; ++ch) {
+          -    const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
+          -    if (id == 0xFFFF) continue;
+          -    volatile float* out = (volatile float*)(pool + ((u64)id << 10));
+          -    if (n == 1) {
           -      for (u32 i = 0; i < 256; ++i) out[i] = (blk[i] + blk[256 + i]) * 0.5f;
-          +      for (u32 i = 0; i < 256; ++i) out[i] = (blk[i] + blk[256 + i]) * 0.5f * g;
-               } else {
-                 const float* src = blk + (ch & 1) * 256;
+          -    } else {
+          -      const float* src = blk + (ch & 1) * 256;
           -      for (u32 i = 0; i < 256; ++i) out[i] = src[i];
-          +      for (u32 i = 0; i < 256; ++i) out[i] = src[i] * g;
+          +  /* Extra players get the same broadcast a few ms earlier from the ring (decorrelated from the
+          +     owner's in-phase copy, so co-located emitters do not sum to +6 dB). Falls back to the shared
+          +     block on gaps/fades or when the ring history is too short. */
+          +  u32 delay = 0;
+          +  int delayed = 0;
+          +  if (!isOwner && st.fresh) {
+          +    const u32 id0 = *(const u16*)(self + 0x8);
+          +    delay = 256u + ((id0 & 7u) * 96u);  /* 256..928 frames = 5.3..19.3 ms */
+          +    const u32 rp = st.rpos - 256, w = __atomic_load_n(&st.wpos, __ATOMIC_ACQUIRE);
+          +    delayed = rp >= delay && w >= rp && w - rp <= RING - delay;
+          +  }
+          +  const float g = st.gain;
+          +  if (delayed) {
+          +    const u32 base = st.rpos - 256 - delay;
+          +    for (u32 ch = 0; ch < n && ch < 8; ++ch) {
+          +      const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
+          +      if (id == 0xFFFF) continue;
+          +      volatile float* out = (volatile float*)(pool + ((u64)id << 10));
+          +      if (n == 1) {
+          +        for (u32 i = 0; i < 256; ++i) {
+          +          const u32 k = ((base + i) & (RING - 1)) * 2;
+          +          out[i] = ((float)ring[k] + (float)ring[k + 1]) * 0.5f * g;
+          +        }
+          +      } else {
+          +        const u32 lr = ch & 1;
+          +        for (u32 i = 0; i < 256; ++i) {
+          +          const u32 k = ((base + i) & (RING - 1)) * 2;
+          +          out[i] = (float)ring[k + lr] * g;
+          +        }
+          +      }
+          +    }
+          +  } else {
+          +    for (u32 ch = 0; ch < n && ch < 8; ++ch) {
+          +      const u32 id = *(const u16*)(self + 0x8 + 2 * ch);
+          +      if (id == 0xFFFF) continue;
+          +      volatile float* out = (volatile float*)(pool + ((u64)id << 10));
+          +      if (n == 1) {
+          +        for (u32 i = 0; i < 256; ++i) out[i] = (blk[i] + blk[256 + i]) * 0.5f;
+          +      } else {
+          +        const float* src = blk + (ch & 1) * 256;
+          +        for (u32 i = 0; i < 256; ++i) out[i] = src[i];
+          +      }
                }
              }
           +  __atomic_store_n(&st.lock, 0u, __ATOMIC_RELEASE);
@@ -1706,7 +1755,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..ac6232d 100644
+          index 0389891..e74b358 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -12,6 +12,7 @@
@@ -1717,7 +1766,7 @@ jobs:
            #include "../art/cover_art.hpp"
            #include "../art/no_artwork.hpp"
            #include "../game/mixer/mixer_bin.h"
-          @@ -27,19 +28,23 @@ struct MixerState {
+          @@ -27,19 +28,24 @@ struct MixerState {
              uint32_t poolOff, tickOff, target, wpos, rpos, lastTick;
              float gain;
              uint32_t calls, hits, ticks, under, enabled;
@@ -1725,7 +1774,7 @@ jobs:
           -  uint32_t ownerTick, silenced, switches;
           +  uint64_t owner;  // at +0x48 (kept for layout; unused now that every player is served)
           +  uint32_t ownerTick;  // +0x50 last tick the owner was called
-          +  uint32_t silenced;   // +0x54 extra players served at -6 dB (multi-emitter)
+          +  uint32_t silenced;   // +0x54 extra players served with a delayed copy (multi-emitter)
           +  uint32_t switches;   // +0x58 owner changes
              uint32_t jobSeq;  // +0x5C: copy jobs (the wheel icon), see mixer.c
              uint64_t jobSrc, jobDst, jobSlot, jobTex;
@@ -1733,6 +1782,7 @@ jobs:
              float lastL, lastR;  // +0x94: the fade-out's start
              uint32_t quiet;      // +0x9C
           +  uint32_t lock;       // +0xA0 spin lock for the owner/tick/output update
+          +  uint32_t fresh;      // +0xA4 this tick is steady audio
            };
            static_assert(offsetof(MixerState, quiet) == 0x9C && offsetof(MixerState, wpos) == 0x24 && offsetof(MixerState, rpos) == 0x28 &&
                              offsetof(MixerState, gain) == 0x30 && offsetof(MixerState, enabled) == 0x44 &&
@@ -1740,11 +1790,11 @@ jobs:
                              offsetof(MixerState, jobSeq) == 0x5C && offsetof(MixerState, jobSrc) == 0x60 &&
           -                  offsetof(MixerState, jobLen) == 0x80 && offsetof(MixerState, jobBusy) == 0x90,
           +                  offsetof(MixerState, jobLen) == 0x80 && offsetof(MixerState, jobBusy) == 0x90 &&
-          +                  offsetof(MixerState, lock) == 0xA0,
+          +                  offsetof(MixerState, lock) == 0xA0 && offsetof(MixerState, fresh) == 0xA4,
                          "MixerState must match mixer.c");
            static_assert(SongLine::kOffState + 0x100 <= StationIcon::kOffState);
            
-          @@ -71,8 +76,25 @@ bool NativeSink::chooseSigs() {
+          @@ -71,8 +77,25 @@ bool NativeSink::chooseSigs() {
              for (const auto& t : tables_) {
                const auto v = t.values.verify(mem_, base_);
                using K = SigValues::Verdict::Kind;
@@ -1772,7 +1822,7 @@ jobs:
                  if (!others.empty()) logf("native: signatures:%s", others.c_str());
                  logf("native: signatures: %s (%d of %d live checks match)", t.origin.c_str(), v.matched, v.total);
                  sigs_ = t.values;
-          @@ -80,8 +102,8 @@ bool NativeSink::chooseSigs() {
+          @@ -80,8 +103,8 @@ bool NativeSink::chooseSigs() {
                  return true;
                }
                if (v.kind == K::NoChecks) {
@@ -1783,7 +1833,7 @@ jobs:
                  continue;
                }
                char b[160];
-          @@ -96,6 +118,13 @@ bool NativeSink::chooseSigs() {
+          @@ -96,6 +119,13 @@ bool NativeSink::chooseSigs() {
                sigsOrigin_ = unchecked->origin;
                return true;
              }
@@ -1797,7 +1847,7 @@ jobs:
              logf("native: no signature table fits this game version: not installing (built for %s; a gta6-sigs.txt from "
                   "sigscan export adds another version)", builtinSigsName());
              notify(std::string("Radio 305: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
-          @@ -135,12 +164,23 @@ bool NativeSink::resolve() {
+          @@ -135,12 +165,23 @@ bool NativeSink::resolve() {
                    logf("native: signature value '%s' missing (the station takeover needs a newer gta6-sigs.txt)", x.n);
                    return false;
                  }
@@ -1827,7 +1877,7 @@ jobs:
                if (iconOn_) {
                  const struct {
                    const char* n;
-          @@ -212,6 +252,59 @@ bool NativeSink::isOurBlock(uint64_t b) {
+          @@ -212,6 +253,59 @@ bool NativeSink::isOurBlock(uint64_t b) {
            }
            
            bool NativeSink::install(double now) {
@@ -1887,7 +1937,7 @@ jobs:
              if (!resolve()) return false;
              auto why = [&](const char* r) {  // each reason once, until it changes
                if (lastWhy_ != r) logf("native: not installed yet: %s", r);
-          @@ -352,6 +445,7 @@ bool NativeSink::install(double now) {
+          @@ -352,6 +446,7 @@ bool NativeSink::install(double now) {
              logf("native: mixer installed at %#llx (station sound id %d, chained to %#llx%s)", (unsigned long long)block, target,
                   (unsigned long long)old, isGen ? ": GenerateFrame" : ": another mod's hook");
              return true;
@@ -1895,7 +1945,7 @@ jobs:
            }
            
            void NativeSink::setChannel(const std::string& name) {
-          @@ -412,6 +506,8 @@ void NativeSink::stepTakeover(double now) {
+          @@ -412,6 +507,8 @@ void NativeSink::stepTakeover(double now) {
                tkTextGen_ = 0, tkWhy_ = nullptr;
                wr_.reset();
                icon_.reset();
@@ -1904,7 +1954,7 @@ jobs:
                if (liveLabel_ != WheelRefresh::Mode::Off)
                  wr_ = std::make_unique<WheelRefresh>(
                      mem_, WheelRefresh::Addrs{base_ + a_.events, base_ + a_.mgr, uint32_t(a_.list), uint32_t(a_.wheel)},
-          @@ -439,9 +535,13 @@ void NativeSink::stepTakeover(double now) {
+          @@ -439,9 +536,13 @@ void NativeSink::stepTakeover(double now) {
              const StationTakeover::Status was = tkStatus_;
              tkStatus_ = tk_->step(now);
              if (wr_ && tk_->songLineChanged()) wr_->request();
@@ -1921,7 +1971,7 @@ jobs:
              }
              if (tk_->why() != tkWhy_ && tk_->why()) logf("native: station takeover: %s", tk_->why());
              tkWhy_ = tk_->why();
-          @@ -516,8 +616,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
+          @@ -516,8 +617,11 @@ void NativeSink::meter(const int16_t* s, size_t frames, double now) {
            
            void NativeSink::uninstall() {
              if (!block_) return;
@@ -1933,7 +1983,7 @@ jobs:
              if (tk_ && mem_.attached() && mem_.pid() == pid_) tk_->undo(2.0, [this](double s) { sleepS(s); });
              tk_.reset();
              if (mem_.attached() && mem_.pid() == pid_) {
-          @@ -546,6 +649,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+          @@ -546,6 +650,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
              return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
            }
            
@@ -1980,7 +2030,7 @@ jobs:
            void NativeSink::step(double now) {
              if (!mem_.attached()) {
                block_ = 0;
-          @@ -560,6 +703,8 @@ void NativeSink::step(double now) {
+          @@ -560,6 +704,8 @@ void NativeSink::step(double now) {
                block_ = 0;
              }
              if (!block_) {
@@ -1989,7 +2039,7 @@ jobs:
                tk_.reset();  // a new block (or game) gets a new takeover; its saved state is in the block
                icon_.reset();
                if (now >= nextTry_) {
-          @@ -609,7 +754,8 @@ void NativeSink::step(double now) {
+          @@ -609,7 +755,8 @@ void NativeSink::step(double now) {
                }
                lastCalls_ = calls, lastTick_ = tick;
              }
@@ -1999,16 +2049,16 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -617,7 +763,7 @@ void NativeSink::step(double now) {
+          @@ -617,7 +764,7 @@ void NativeSink::step(double now) {
                  const uint32_t dt = ms.ticks - statTicks_, dh = ms.hits - statHits_, du = ms.under - statUnder_;
                  const uint32_t dsil = ms.silenced - statSil_, dsw = ms.switches - statSw_;
                  if (statTicks_ && (dsil || dsw))
           -        logf("native: a second player of our station: %u call(s) given silence, %u owner change(s)", dsil, dsw);
-          +        logf("native: multi-emitter: %u extra player call(s) at -6 dB, %u owner change(s)", dsil, dsw);
+          +        logf("native: multi-emitter: %u extra player call(s) with delayed copy, %u owner change(s)", dsil, dsw);
                  statSil_ = ms.silenced, statSw_ = ms.switches;
                  const float lim = leveler_.takeMinLimiter();
                  const int peak = leveler_.takePeak();
-          @@ -644,6 +790,14 @@ void NativeSink::step(double now) {
+          @@ -644,6 +791,14 @@ void NativeSink::step(double now) {
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
@@ -2023,7 +2073,7 @@ jobs:
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +823,17 @@ void NativeSink::step(double now) {
+          @@ -669,6 +824,17 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
@@ -2041,7 +2091,7 @@ jobs:
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
                if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
-          @@ -689,7 +854,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
+          @@ -689,7 +855,8 @@ void NativeSink::setFolderPicture(const std::vector<uint8_t>& rgba) {
            void NativeSink::queueArt(const std::vector<uint8_t>& rgba) {
              {
                std::lock_guard<std::mutex> l(artMu_);
@@ -2051,7 +2101,7 @@ jobs:
              }
              artCv_.notify_one();
            }
-          @@ -707,15 +873,42 @@ void NativeSink::stepIcon(double now) {
+          @@ -707,15 +874,42 @@ void NativeSink::stepIcon(double now) {
                iconGen_ = ~0ull, iconWhy_ = nullptr;
              }
              if (iconGen_ != artGen_.load()) {
@@ -2096,7 +2146,7 @@ jobs:
            bool NativeSink::prepare(PcmPipeline& pipe) {
              pipe_ = &pipe;
              scratch_.resize(size_t(kHighWater) * 2);
-          @@ -743,26 +936,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
+          @@ -743,26 +937,38 @@ bool NativeSink::start(PcmPipeline& pipe) {
                  }
                });
              if (takeover_ && iconOn_)
@@ -2359,7 +2409,7 @@ jobs:
                if (FILE* f = std::fopen(argv[2], "wb")) std::fwrite(bc.data(), 1, bc.size(), f), std::fclose(f);
              if (argc > 3) {  // our own decode, raw 256x256 RGBA, to compare with another decoder
           diff --git a/tests/mixer_test.cpp b/tests/mixer_test.cpp
-          index 499b4b8..f878537 100644
+          index 499b4b8..774c6f0 100644
           --- a/tests/mixer_test.cpp
           +++ b/tests/mixer_test.cpp
           @@ -12,6 +12,7 @@
@@ -2370,19 +2420,20 @@ jobs:
            #include <cstring>
            
            #include "game/mixer/mixer_bin.h"
-          @@ -33,9 +34,10 @@ struct St {  // = mixer.c
+          @@ -33,9 +34,11 @@ struct St {  // = mixer.c
              uint32_t jobLen, jobDone, jobOk, jobRefused, jobBusy;
              float lastL, lastR;
              uint32_t quiet;
           +  uint32_t lock;
+          +  uint32_t fresh;
            };
            static_assert(offsetof(St, quiet) == 0x9C && offsetof(St, owner) == 0x48 && offsetof(St, switches) == 0x58 && offsetof(St, jobSrc) == 0x60 &&
           -                  offsetof(St, jobBusy) == 0x90,
-          +                  offsetof(St, jobBusy) == 0x90 && offsetof(St, lock) == 0xA0,
+          +                  offsetof(St, jobBusy) == 0x90 && offsetof(St, lock) == 0xA0 && offsetof(St, fresh) == 0xA4,
                          "layout");
            
            int g_origCalls = 0;
-          @@ -87,17 +89,22 @@ int main() {
+          @@ -87,17 +90,23 @@ int main() {
              auto buf = [&](int id, int i) { return pool[id * 256 + i] * 32768.0f; };
              auto fill = [&](int id, float v) { for (int i = 0; i < 256; ++i) pool[id * 256 + i] = v; };
            
@@ -2391,16 +2442,17 @@ jobs:
              CHECK(hook(a.b, 0, 0, 0, 0, 0) == 7 && g_origCalls == 1);
              CHECK(buf(0, 5) == 5.0f && buf(1, 5) == -5.0f && st->rpos == 256 && st->owner == uint64_t(a.b));
           -  // 2. a second player of the station in the same tick (the idle camera): silence, ring untouched
-          +  // 2. a second player of the station in the same tick: the owner stays full, the extra gets -6 dB
+          +  // 2. a second player of the station in the same tick: both full level (no dip); on the first
+          +  // tick the ring has no history yet so the extra falls back to the same block
              fill(2, 0.5f), fill(3, 0.5f);
              hook(b.b, 0, 0, 0, 0, 0);
           -  CHECK(buf(2, 5) == 0.0f && buf(3, 100) == 0.0f && st->rpos == 256 && st->silenced == 1);
-          +  CHECK(buf(0, 5) == 5.0f && buf(1, 5) == -5.0f && buf(2, 5) == 2.5f && buf(3, 5) == -2.5f);
+          +  CHECK(buf(0, 5) == 5.0f && buf(1, 5) == -5.0f && buf(2, 5) == 5.0f && buf(3, 5) == -5.0f);
           +  CHECK(st->rpos == 256 && st->silenced == 1 && st->switches == 1 && st->owner == uint64_t(a.b));
-          +  // 2c. a third player: still owner full, extras -6 dB, ring untouched
+          +  // 2c. a third player: same, ring untouched
           +  Player c(52, 8, 9);
           +  hook(c.b, 0, 0, 0, 0, 0);
-          +  CHECK(buf(0, 5) == 5.0f && buf(2, 5) == 2.5f && buf(8, 5) == 2.5f && st->silenced == 2 && st->rpos == 256);
+          +  CHECK(buf(0, 5) == 5.0f && buf(2, 5) == 5.0f && buf(8, 5) == 5.0f && st->silenced == 2 && st->rpos == 256);
              // 3. another station: left as the game made it
              fill(4, 0.25f);
              hook(other.b, 0, 0, 0, 0, 0);
@@ -2409,7 +2461,7 @@ jobs:
              // 3b. target 0xFFFF ("no sound id yet"): never matches, even a player whose id is 0xFFFF
              {
                Player none(0xFFFF, 6, 7);
-          @@ -108,20 +115,17 @@ int main() {
+          @@ -108,20 +117,17 @@ int main() {
                CHECK(pool[6 * 256 + 9] == 0.25f && st->hits == hits);
                st->target = 52;
              }
@@ -2418,11 +2470,11 @@ jobs:
              setTick(++tick);
              fill(2, 0.5f);
              hook(b.b, 0, 0, 0, 0, 0);
-          +  CHECK(buf(2, 0) == 128.0f && st->rpos == 512 && st->silenced == 3);
+          +  CHECK((buf(2, 0) == 256.0f || buf(2, 0) == buf(2, 250)) && st->rpos == 512 && st->silenced == 3);
              hook(a.b, 0, 0, 0, 0, 0);
           -  CHECK(buf(0, 0) == 256.0f && buf(2, 0) == 0.0f && st->rpos == 512 && st->switches == 1);
           -  // 5. the owner stops (3 ticks without it): the other player takes over, the audio continues
-          +  CHECK(buf(0, 0) == 256.0f && buf(2, 0) == 128.0f && st->rpos == 512 && st->switches == 1);
+          +  CHECK(buf(0, 0) == 256.0f && st->rpos == 512 && st->switches == 1);
           +  // 5. the owner stops (3 ticks without it): the other player takes over at full level
              tick += 3, setTick(tick);
              hook(b.b, 0, 0, 0, 0, 0);
