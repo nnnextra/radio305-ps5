@@ -618,7 +618,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..65a8956 100644
+          index 0389891..8932886 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -797,17 +797,19 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -644,6 +763,9 @@ void NativeSink::step(double now) {
+          @@ -644,6 +763,11 @@ void NativeSink::step(double now) {
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
           +    // The new track's first packets arrive with a small gap, like after a pause: prefill before feeding.
-          +    prefillHold_ = true;
-          +    prefillStart_ = now;
+          +    if (onGamePaused_) {
+          +      prefillHold_ = true;
+          +      prefillStart_ = now;
+          +    }
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +791,10 @@ void NativeSink::step(double now) {
+          @@ -669,6 +793,10 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
