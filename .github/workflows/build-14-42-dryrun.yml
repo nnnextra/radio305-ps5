@@ -59,6 +59,60 @@ jobs:
            find_package(Threads REQUIRED)
            target_link_libraries(radio305-core PRIVATE Threads::Threads)
            
+          diff --git a/src/game/block_mapper.cpp b/src/game/block_mapper.cpp
+          index 13b2e88..64d7ffe 100644
+          --- a/src/game/block_mapper.cpp
+          +++ b/src/game/block_mapper.cpp
+          @@ -40,6 +40,34 @@ double BlockMapper::now() const {
+             if (now_) return now_();
+             return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+           }
+          +
+          +void BlockMapper::preflight(const BlockSpec& s) {
+          +  const uint64_t fnMmap = kern_.libkernelSymbol(kNidMmap);
+          +  const uint64_t fnMprot = kern_.libkernelSymbol(kNidMprotect), fnErr = kern_.libkernelSymbol(kNidError);
+          +  uint64_t gotMprot = 0, gotErr = 0;
+          +  const bool gm = mem_.read(s.gotMprotect, &gotMprot, 8);
+          +  const bool ge = mem_.read(s.gotError, &gotErr, 8);
+          +  logf("PREFLIGHT: libkernel mmap=%#llx; mprotect=%#llx vs GOT %s=%#llx; __error=%#llx vs GOT %s=%#llx; match=%s",
+          +       (unsigned long long)fnMmap, (unsigned long long)fnMprot, gm ? "ok" : "FAILED", (unsigned long long)gotMprot,
+          +       (unsigned long long)fnErr, ge ? "ok" : "FAILED", (unsigned long long)gotErr,
+          +       (fnMmap && fnMprot && fnErr && gm && ge && fnMprot == gotMprot && fnErr == gotErr) ? "yes" : "no");
+          +  for (size_t i = 0; i < s.gaps.size(); ++i) {
+          +    const uint64_t gap = s.gaps[i];
+          +    const int prot = kern_.protection(gap, sizeof kBoot);
+          +    const bool empty = emptyWindow(mem_, gap);
+          +    logf("PREFLIGHT: gap[%zu]=%#llx protection=%d empty=%s", i, (unsigned long long)gap, prot, empty ? "yes" : "no");
+          +  }
+          +  for (size_t i = 0; i < s.blocks.size(); ++i) {
+          +    const uint64_t b = s.blocks[i];
+          +    const int prot = kern_.protection(b, s.size);
+          +    logf("PREFLIGHT: block[%zu]=%#llx protection=%d (%s)", i, (unsigned long long)b, prot,
+          +         prot < 0 ? "free" : (prot == 7 ? "RWX" : "mapped"));
+          +  }
+          +  uint64_t old = 0;
+          +  const bool sok = mem_.read(s.slot, &old, 8);
+          +  logf("PREFLIGHT: wave player slot at %#llx readable=%s holds=%#llx", (unsigned long long)s.slot,
+          +       sok ? "yes" : "no", (unsigned long long)old);
+          +}
+           void BlockMapper::sleep(double s) const {
+             if (sleep_) return sleep_(s);
+             std::this_thread::sleep_for(std::chrono::duration<double>(s));
+          diff --git a/src/game/block_mapper.hpp b/src/game/block_mapper.hpp
+          index 288b73b..6b943b8 100644
+          --- a/src/game/block_mapper.hpp
+          +++ b/src/game/block_mapper.hpp
+          @@ -56,6 +56,10 @@ class BlockMapper {
+             // The block's address once it is mapped RWX (made now or reused); 0 if not (why() says why;
+             // retryable() = worth trying again later, e.g. no audio calls while the game was paused).
+             uint64_t map(const BlockSpec& s);
+          +  // Read-only preflight for diagnostics builds: log the same lookups map() relies on
+          +  // (libkernel symbols vs game GOT, gap protection/emptiness, block candidate protection)
+          +  // without changing any protection or writing game memory.
+          +  void preflight(const BlockSpec& s);
+             const char* why() const { return why_; }
+             bool retryable() const { return retry_; }
+             bool reused() const { return reused_; }
           diff --git a/src/game/game_memory.hpp b/src/game/game_memory.hpp
           index 181d738..ab36d3e 100644
           --- a/src/game/game_memory.hpp
@@ -327,7 +381,7 @@ jobs:
                sink = std::move(ns);
                native->setVolume(cfg.volume);
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..7597ee2 100644
+          index 0389891..f777cea 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -383,7 +437,7 @@ jobs:
              logf("native: no signature table fits this game version: not installing (built for %s; a gta6-sigs.txt from "
                   "sigscan export adds another version)", builtinSigsName());
              notify(std::string("Radio 305: this GTA VI version isn't supported (built for ") + builtinSigsName() + ")");
-          @@ -212,6 +236,50 @@ bool NativeSink::isOurBlock(uint64_t b) {
+          @@ -212,6 +236,59 @@ bool NativeSink::isOurBlock(uint64_t b) {
            }
            
            bool NativeSink::install(double now) {
@@ -427,6 +481,15 @@ jobs:
           +         (unsigned long long)old, (unsigned long long)(base_ + a_.gen));
           +    for (size_t i = 0; i < gaps_.size(); ++i)
           +      logf("DRY RUN: bootstrap gap[%zu]=%#llx", i, (unsigned long long)gaps_[i]);
+          +    BlockSpec pre;
+          +    pre.slot = slotVa;
+          +    pre.gaps = gaps_;
+          +    pre.sharedGaps = sharedGaps_;
+          +    for (int i = 0; i < kBlockChoices; ++i) pre.blocks.push_back(base_ + blockFor(a_.bssEnd, i));
+          +    pre.size = kBlockSize;
+          +    pre.gotMprotect = base_ + a_.gotMprot;
+          +    pre.gotError = base_ + a_.gotErr;
+          +    mapper_.preflight(pre);
           +    logf("DRY RUN: stopping here before any game-memory write; no block mapped, no hook installed");
           +  }
           +  return false;
@@ -434,7 +497,7 @@ jobs:
              if (!resolve()) return false;
              auto why = [&](const char* r) {  // each reason once, until it changes
                if (lastWhy_ != r) logf("native: not installed yet: %s", r);
-          @@ -352,6 +420,7 @@ bool NativeSink::install(double now) {
+          @@ -352,6 +429,7 @@ bool NativeSink::install(double now) {
              logf("native: mixer installed at %#llx (station sound id %d, chained to %#llx%s)", (unsigned long long)block, target,
                   (unsigned long long)old, isGen ? ": GenerateFrame" : ": another mod's hook");
              return true;
