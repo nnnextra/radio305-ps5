@@ -778,55 +778,6 @@ static int check_state(int pid, uint64_t base, const Table *t, const Map *maps, 
                   tcount, tbitmap, tpool, tstride,
                   (tcount > 0 && tcount <= 0x3fffffu && tstride > 0 && tstride < 0x1000u) ? "yes" : "no")) return 7;
 
-    // Hook target probe: report the first 32 bytes of station_current_track and whether
-    // the first 8 match the no-track hook's expected original prologue.
-    uint64_t oTrack = 0;
-    if (!val_get(t, "station_current_track", &oTrack) || oTrack >= t->end) {
-        if (!log_line("STATE hook target: station_current_track missing/out of range in table")) return 7;
-    } else {
-        const uint64_t fn = base + oTrack;
-        if (!mapped_abs(maps, n, fn, 32, X)) {
-            if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " not mapped executable", fn)) return 7;
-        } else if (!state_identity(pid) || c.reads >= STATE_MAX_READS) {
-            if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " not read (identity/budget)", fn)) return 7;
-        } else {
-            static const unsigned char original8[8] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48};
-            unsigned char code[32];
-            memset(code, 0xa5, sizeof code);
-            ++c.reads;
-            int rc = mdbg_copyout((pid_t)pid, (intptr_t)fn, code, sizeof code);
-            bool moved = false;
-            for (size_t i = 0; i < sizeof code; ++i) if (code[i] != 0xa5) { moved = true; break; }
-            int prot = -1, setrc = -1, rc2 = -1;
-            if (rc == 0 && !moved) {
-                // mdbg_copyout returned 0 without copying on this execute-only page.
-                // Try making the page readable+writable briefly, then restore.
-                prot = kernel_get_vmem_protection(pid, (intptr_t)fn, sizeof code);
-                if (prot >= 0) {
-                    setrc = kernel_set_vmem_protection(pid, (intptr_t)fn, sizeof code, prot | 1 | 2);
-                    if (setrc == 0) {
-                        memset(code, 0xa5, sizeof code);
-                        rc2 = mdbg_copyout((pid_t)pid, (intptr_t)fn, code, sizeof code);
-                        moved = false;
-                        for (size_t i = 0; i < sizeof code; ++i) if (code[i] != 0xa5) { moved = true; break; }
-                    }
-                    kernel_set_vmem_protection(pid, (intptr_t)fn, sizeof code, prot);
-                }
-            } else {
-                moved = (rc == 0 && moved);
-            }
-            if (rc != 0) {
-                if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " debugger read failed rc=%d", fn, rc2 >= 0 ? rc2 : rc)) return 7;
-            } else {
-                char hex[sizeof code * 2 + 1];
-                for (size_t i = 0; i < sizeof code; ++i) snprintf(hex + i * 2, 3, "%02x", code[i]);
-                if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " original8=%s bytes=%s moved=%s prot=%d setrc=%d rc2=%d", fn,
-                              !memcmp(code, original8, sizeof original8) ? "yes" : "no", hex, moved ? "yes" : "no",
-                              prot, setrc, rc2)) return 7;
-            }
-        }
-    }
-
     if (target >= 0) {
         if (!log_line("SUMMARY radio state: %u debugger read(s); target found at station[%d]; tuned %s target; no game writes or hooks",
                       c.reads, target, tuned == target_station ? "matches" : "does not match")) return 7;
