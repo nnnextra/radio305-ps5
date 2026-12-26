@@ -428,7 +428,7 @@ jobs:
              if (s_.unlocked) {
                Mgr g;
           diff --git a/src/main.cpp b/src/main.cpp
-          index 8318b40..815a0dc 100644
+          index 8318b40..9278cba 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
           @@ -180,9 +180,9 @@ int main(int argc, char** argv) {
@@ -443,6 +443,17 @@ jobs:
                native = ns.get();
                sink = std::move(ns);
                native->setVolume(cfg.volume);
+          @@ -338,6 +338,10 @@ int main(int argc, char** argv) {
+               } else {
+                 target = spotify;
+               }
+          +    native->setOnGamePaused([&stations, spotify](bool paused) {
+          +      if (auto* s = stations.load()) s->setGamePaused(paused);
+          +      else if (spotify) spotify->setPaused(paused);
+          +    });
+               net.run(pipe, g_running);
+               target = nullptr;
+               stations = nullptr;
           diff --git a/src/platform/platform.cpp b/src/platform/platform.cpp
           index 437d1ea..0b61bab 100644
           --- a/src/platform/platform.cpp
@@ -456,7 +467,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..f777cea 100644
+          index 0389891..8926f50 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -580,8 +591,55 @@ jobs:
            }
            
            void NativeSink::setChannel(const std::string& name) {
+          @@ -546,6 +624,38 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+             return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+           }
+           
+          +// GTA VI 01.003.001 game clock (u32 ms): stops while the pause menu / map is open (or the app is
+          +// suspended), so a stopped clock is our cue to pause Spotify and resume it when gameplay runs again.
+          +// Addresses from the public Leonida Enhanced Edition 01.003.001 data_radio.h (same program as PPSA01547).
+          +static constexpr uint64_t kGameMsRva = 0xACEF23Cu;
+          +static constexpr uint64_t kPauseMenuRva = 0xE6B5E20u, kPauseOtherRva = 0xE674DB2u, kWorldPausedRva = 0xE6BF620u;
+          +
+          +void NativeSink::pollGamePause(double now) {
+          +  if (!onGamePaused_ || now < nextGamePausePoll_) return;
+          +  nextGamePausePoll_ = now + 0.05;
+          +  uint32_t ms = 0xA5A5A5A5u;
+          +  if (!mem_.read(base_ + kGameMsRva, &ms, 4) || ms == 0xA5A5A5A5u) return;
+          +  if (!gameClockSeen_) {
+          +    gameClockSeen_ = true, lastGameMs_ = ms, gameMsChangeT_ = now;
+          +    return;
+          +  }
+          +  if (ms != lastGameMs_) {
+          +    lastGameMs_ = ms, gameMsChangeT_ = now;
+          +    ++gameClockChanges_;
+          +  }
+          +  const bool paused = gameClockChanges_ >= 1 && now - gameMsChangeT_ > 0.35;
+          +  if (paused == gamePaused_) return;
+          +  gamePaused_ = paused;
+          +  uint8_t pm = 0, po = 0, wp = 0;
+          +  mem_.read(base_ + kPauseMenuRva, &pm, 1);
+          +  mem_.read(base_ + kPauseOtherRva, &po, 1);
+          +  mem_.read(base_ + kWorldPausedRva, &wp, 1);
+          +  logf("native: game clock %s (ms=%u, changes=%d, flags pause_menu=%u pause_other=%u world_paused=%u)",
+          +       paused ? "stopped: pausing input" : "running again: resuming input", ms, gameClockChanges_, unsigned(pm),
+          +       unsigned(po), unsigned(wp));
+          +  onGamePaused_(paused);
+          +}
+          +
+           void NativeSink::step(double now) {
+             if (!mem_.attached()) {
+               block_ = 0;
+          @@ -610,6 +720,7 @@ void NativeSink::step(double now) {
+               lastCalls_ = calls, lastTick_ = tick;
+             }
+             if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now);
+          +  pollGamePause(now);
+             if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
+               nextStats_ = now + 5;
+               MixerState ms{};
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 2d9cdbb..d722ebc 100644
+          index 2d9cdbb..e1b53c0 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
           @@ -57,9 +57,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
@@ -599,7 +657,16 @@ jobs:
              NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
                  : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
              const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
-          @@ -180,6 +183,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -86,6 +89,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
+             // (TriggerGesture). The handler runs on its own thread, never on the audio one.
+             void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
+          +  // Game pause/menu state (game clock stopped): pause/resume the input (Spotify) on the sink thread.
+          +  void setOnGamePaused(std::function<void(bool)> h) { onGamePaused_ = std::move(h); }
+             // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
+             void setHint(bool on) { hint_ = on; ++textGen_; }
+             // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
+          @@ -180,6 +185,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              BlockMapper mapper_;
              std::vector<SigTable> tables_;
              bool allowUnchecked_;
@@ -607,6 +674,70 @@ jobs:
              SigValues sigs_;           // the chosen table
              std::string sigsOrigin_;   // its origin; empty until chosen
              bool sigsRefused_ = false; // no table fits this game: never install
+          @@ -208,6 +214,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             double nextPoll_ = 0;
+             bool wasOpen_ = false;
+             std::function<void(TriggerGesture::Event)> onInput_;
+          +  void pollGamePause(double now);
+          +  std::function<void(bool)> onGamePaused_;
+          +  bool gamePaused_ = false, gameClockSeen_ = false;
+          +  uint32_t lastGameMs_ = 0;
+          +  int gameClockChanges_ = 0;
+          +  double gameMsChangeT_ = 0, nextGamePausePoll_ = 0;
+             std::atomic<bool> hint_{true};
+             void checkHintFile(double now);
+             std::string hintOverride_[2];  // guarded by textMu_
+          diff --git a/src/source/station_switch.cpp b/src/source/station_switch.cpp
+          index d182005..4199b7d 100644
+          --- a/src/source/station_switch.cpp
+          +++ b/src/source/station_switch.cpp
+          @@ -254,4 +254,24 @@ void StationSwitch::setPaused(bool p) {
+             }
+           }
+           
+          +void StationSwitch::setGamePaused(bool p) {
+          +  std::lock_guard<std::mutex> lk(mx_);
+          +  if (gamePaused_ == p) return;
+          +  gamePaused_ = p;
+          +  if (!lib_.folders()[size_t(cur_)].spotify || !spotify_) return;
+          +  if (p) {
+          +    if (spotifyPlaying_ && !userPaused_) {
+          +      spotify_->setPaused(true);
+          +      gamePausedSpotify_ = true;
+          +      logf("radio: game paused: Spotify paused");
+          +    }
+          +  } else if (gamePausedSpotify_) {
+          +    gamePausedSpotify_ = false;
+          +    if (!userPaused_) {
+          +      spotify_->setPaused(false);
+          +      logf("radio: game resumed: Spotify resumed");
+          +    }
+          +  }
+          +}
+          +
+           }  // namespace sr
+          diff --git a/src/source/station_switch.hpp b/src/source/station_switch.hpp
+          index 92c1a6f..efa5279 100644
+          --- a/src/source/station_switch.hpp
+          +++ b/src/source/station_switch.hpp
+          @@ -73,6 +73,8 @@ class StationSwitch final : public Controllable {
+             void next() override;
+             void previous() override;
+             void setPaused(bool p) override;
+          +  // Game pause/menu (game clock stopped): pause Spotify while the game is paused, resume when it runs again.
+          +  void setGamePaused(bool p);
+           
+            private:
+             class SpotifyMeta final : public MetadataSink {
+          @@ -105,6 +107,8 @@ class StationSwitch final : public Controllable {
+             Controllable* spotify_ = nullptr;
+             std::atomic<bool>* netMuted_ = nullptr;
+             bool userPaused_ = false;      // setPaused(true)
+          +  bool gamePaused_ = false;      // setGamePaused(true)
+          +  bool gamePausedSpotify_ = false;  // we paused Spotify because the game paused
+             bool spotifyPlaying_ = false;  // Soloist's last playback_state
+             bool resumeSpotify_ = false;   // we paused it when leaving folder 0
+             bool haveSpotifyNp_ = false;
           RADIO_FULL_PATCH
           git apply --check "$RUNNER_TEMP/ppsa01547-full.patch"
           git apply "$RUNNER_TEMP/ppsa01547-full.patch"
