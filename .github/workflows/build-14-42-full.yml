@@ -59,6 +59,152 @@ jobs:
            find_package(Threads REQUIRED)
            target_link_libraries(radio305-core PRIVATE Threads::Threads)
            
+          diff --git a/src/audio/leveler.hpp b/src/audio/leveler.hpp
+          index 0021133..4b628f2 100644
+          --- a/src/audio/leveler.hpp
+          +++ b/src/audio/leveler.hpp
+          @@ -6,6 +6,7 @@
+           // GTA's own stations, which are mastered like real radio. A fixed boost brings it up;
+           // the limiter keeps peaks under ~-0.8 dBFS so the boost never clips. The limiter reacts
+           // within one block (attack) and recovers over about a second (release).
+          +// An optional low-shelf filter adds bass before the gain/limiter (bass_db, default 0 = off).
+           #include <algorithm>
+           #include <atomic>
+           #include <cmath>
+          @@ -22,6 +23,7 @@ class Leveler {
+           
+             // Any thread (the station switch changes it while audio plays).
+             void setBoostDb(float db) { gain_ = std::pow(10.0f, std::clamp(db, -24.0f, 18.0f) / 20.0f); }
+          +  void setBassDb(float db);
+             float boost() const { return gain_; }
+             float limiterGain() const { return lim_; }
+             // Lowest limiter gain and highest input peak (0..32768) since the last call; resets both.
+          @@ -31,26 +33,45 @@ class Leveler {
+           
+             void process(int16_t* s, size_t frames) {
+               const float gain = gain_;
+          -    if (gain == 1.0f && lim_ >= 1.0f) {
+          +    const bool bass = bassActive_;
+          +    if (!bass && gain == 1.0f && lim_ >= 1.0f) {
+                 // Unity and not limiting: nothing to do (the input already fits).
+                 return;
+               }
+          +    float fb[kBlock * 2];
+               for (size_t off = 0; off < frames; off += kBlock) {
+                 const size_t n = std::min(kBlock, frames - off);
+                 int16_t* b = s + off * 2;
+          -      int peak = 0;
+          -      for (size_t i = 0; i < n * 2; ++i) peak = std::max(peak, std::abs(int(b[i])));
+          -      peakIn_ = std::max(peakIn_, peak);
+          +      float peak = 0.0f;
+          +      if (bass) {
+          +        for (size_t i = 0; i < n; ++i) {
+          +          for (int c = 0; c < 2; ++c) {
+          +            const float x = float(b[i * 2 + c]);
+          +            const float y = b0_ * x + z1_[c];
+          +            z1_[c] = b1_ * x - a1_ * y + z2_[c];
+          +            z2_[c] = b2_ * x - a2_ * y;
+          +            fb[i * 2 + c] = y;
+          +            peak = std::max(peak, std::fabs(y));
+          +          }
+          +        }
+          +      } else {
+          +        for (size_t i = 0; i < n * 2; ++i) {
+          +          const float v = float(b[i]);
+          +          fb[i] = v;
+          +          peak = std::max(peak, std::fabs(v));
+          +        }
+          +      }
+          +      peakIn_ = std::max(peakIn_, int(std::min(peak + 0.5f, 32767.0f)));
+                 const float g0 = prev_;
+                 float target = lim_;
+          -      if (float(peak) * gain * target > kCeiling) target = kCeiling / (float(peak) * gain);
+          +      if (peak * gain * target > kCeiling) target = kCeiling / (peak * gain);
+                 // Attack: instantly down to what this block needs; release: slowly back toward 1.
+                 // Ramp from the previous gain only when rising, so a loud block is never overshot.
+                 const float g1 = gain * target;
+                 for (size_t i = 0; i < n; ++i) {
+                   const float g = g1 < g0 ? g1 : g0 + (g1 - g0) * float(i) / float(n);
+                   for (int c = 0; c < 2; ++c) {
+          -          const float v = float(b[i * 2 + c]) * g;
+          +          const float v = fb[i * 2 + c] * g;
+                     b[i * 2 + c] = int16_t(std::clamp(v, -32768.0f, 32767.0f));
+                   }
+                 }
+          @@ -66,6 +87,33 @@ class Leveler {
+             float prev_ = 1.0f;  // total gain applied at the end of the last block
+             float minLim_ = 1.0f;
+             int peakIn_ = 0;
+          +  bool bassActive_ = false;
+          +  // Low-shelf biquad (RBJ cookbook): 110 Hz, slope 0.7, direct form II transposed, per channel.
+          +  float b0_ = 1.0f, b1_ = 0.0f, b2_ = 0.0f, a1_ = 0.0f, a2_ = 0.0f;
+          +  float z1_[2] = {0.0f, 0.0f}, z2_[2] = {0.0f, 0.0f};
+           };
+           
+          +inline void Leveler::setBassDb(float db) {
+          +  db = std::clamp(db, -12.0f, 12.0f);
+          +  if (std::fabs(db) < 0.05f) {
+          +    bassActive_ = false;
+          +    b0_ = 1.0f, b1_ = b2_ = a1_ = a2_ = 0.0f;
+          +    z1_[0] = z1_[1] = z2_[0] = z2_[1] = 0.0f;
+          +    return;
+          +  }
+          +  constexpr float kPi = 3.14159265358979323846f;
+          +  const float A = std::pow(10.0f, db / 40.0f);
+          +  const float w0 = 2.0f * kPi * 110.0f / 48000.0f;
+          +  const float cw = std::cos(w0), sw = std::sin(w0);
+          +  const float alpha = sw * 0.5f * std::sqrt((A + 1.0f / A) * (1.0f / 0.7f - 1.0f) + 2.0f);
+          +  const float k = 2.0f * std::sqrt(A) * alpha;
+          +  const float a0 = (A + 1.0f) + (A - 1.0f) * cw + k;
+          +  b0_ = A * ((A + 1.0f) - (A - 1.0f) * cw + k) / a0;
+          +  b1_ = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cw) / a0;
+          +  b2_ = A * ((A + 1.0f) - (A - 1.0f) * cw - k) / a0;
+          +  a1_ = -2.0f * ((A - 1.0f) + (A + 1.0f) * cw) / a0;
+          +  a2_ = ((A + 1.0f) + (A - 1.0f) * cw - k) / a0;
+          +  bassActive_ = true;
+          +}
+          +
+           }  // namespace sr
+          diff --git a/src/config.cpp b/src/config.cpp
+          index 81b2f54..fbd6164 100644
+          --- a/src/config.cpp
+          +++ b/src/config.cpp
+          @@ -29,6 +29,7 @@ bool Config::set(const std::string& key, const std::string& v) {
+             else if (key == "cover") cover = v;
+             else if (key == "volume") volume = std::atoi(v.c_str());
+             else if (key == "boost_db") boostDb = float(std::atof(v.c_str()));
+          +  else if (key == "bass_db") bassDb = float(std::atof(v.c_str()));
+             else if (key == "net_port") netPort = std::atoi(v.c_str());
+             else if (key == "net_bind") netBind = v;
+             else if (key == "soloist_ws") soloistWs = v;
+          @@ -101,6 +102,7 @@ void Config::clamp() {
+             };
+             fit(volume, 0, 100, "volume");
+             fit(boostDb, -24.0f, 18.0f, "boost_db");
+          +  fit(bassDb, -12.0f, 12.0f, "bass_db");
+             fit(musicBoostDb, -24.0f, 18.0f, "music_boost_db");
+             fit(netPort, 1, 65535, "net_port");
+             in_addr addr{};
+          diff --git a/src/config.hpp b/src/config.hpp
+          index 1f7d29f..60970eb 100644
+          --- a/src/config.hpp
+          +++ b/src/config.hpp
+          @@ -31,6 +31,7 @@
+           //   volume=100                0..100, the station's own level
+           //   boost_db=6                Spotify's make-up gain in dB, with a peak limiter (-24..18; 0 = off):
+           //                             Spotify is mastered quieter than GTA's stations
+          +//   bass_db=0                 low-shelf bass boost in dB at 110 Hz before the gain/limiter (-12..12)
+           //   music_boost_db=0          the same for your music files
+           //
+           // The wheel
+          @@ -63,6 +64,7 @@ struct Config {
+             std::string cover;  // optional JPEG/PNG for the wheel icon (tone/wav sources)
+             int volume = 100;
+             float boostDb = 6.0f;  // make-up gain before the game, with a peak limiter
+          +  float bassDb = 0.0f;   // low-shelf bass boost (dB) before the limiter
+             int netPort = 9204;  // source=net listen port
+             std::string netBind = "127.0.0.1";
+             std::string soloistWs = "127.0.0.1:9090";  // Soloist's --ws API (empty = none, e.g. a PC bridge)
           diff --git a/src/game/block_mapper.cpp b/src/game/block_mapper.cpp
           index 13b2e88..64d7ffe 100644
           --- a/src/game/block_mapper.cpp
@@ -428,10 +574,10 @@ jobs:
              if (s_.unlocked) {
                Mgr g;
           diff --git a/src/main.cpp b/src/main.cpp
-          index 8318b40..9278cba 100644
+          index 8318b40..4ce02f0 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
-          @@ -180,9 +180,9 @@ int main(int argc, char** argv) {
+          @@ -180,13 +180,14 @@ int main(int argc, char** argv) {
                  }
                  sr::SigValues builtin;
                  if (builtin.parse(sr::builtinSigsText()))
@@ -443,7 +589,12 @@ jobs:
                native = ns.get();
                sink = std::move(ns);
                native->setVolume(cfg.volume);
-          @@ -338,6 +338,10 @@ int main(int argc, char** argv) {
+               native->setBoostDb(cfg.boostDb);
+          +    native->setBassDb(cfg.bassDb);
+               native->setTakeover(true);
+               native->setSongLine(cfg.songLine);
+               native->setStationHash(cfg.radioStation);
+          @@ -338,6 +339,10 @@ int main(int argc, char** argv) {
                } else {
                  target = spotify;
                }
@@ -467,7 +618,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..8926f50 100644
+          index 0389891..94d3f80 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -591,7 +742,7 @@ jobs:
            }
            
            void NativeSink::setChannel(const std::string& name) {
-          @@ -546,6 +624,38 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+          @@ -546,6 +624,46 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
              return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
            }
            
@@ -617,6 +768,14 @@ jobs:
           +  const bool paused = gameClockChanges_ >= 1 && now - gameMsChangeT_ > 0.35;
           +  if (paused == gamePaused_) return;
           +  gamePaused_ = paused;
+          +  if (paused) {
+          +    prefillHold_ = false;
+          +  } else {
+          +    // Resuming: give Soloist time to restart its stream and let the pipeline build a small lead
+          +    // (about 150 ms) before feeding the game ring again; this avoids the stutter after unpausing.
+          +    prefillHold_ = true;
+          +    prefillStart_ = now;
+          +  }
           +  uint8_t pm = 0, po = 0, wp = 0;
           +  mem_.read(base_ + kPauseMenuRva, &pm, 1);
           +  mem_.read(base_ + kPauseOtherRva, &po, 1);
@@ -630,7 +789,7 @@ jobs:
            void NativeSink::step(double now) {
              if (!mem_.attached()) {
                block_ = 0;
-          @@ -610,6 +720,7 @@ void NativeSink::step(double now) {
+          @@ -610,6 +728,7 @@ void NativeSink::step(double now) {
                lastCalls_ = calls, lastTick_ = tick;
              }
              if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now);
@@ -638,8 +797,19 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
+          @@ -669,6 +788,10 @@ void NativeSink::step(double now) {
+               if (frames) pipe_->pullAvailable(scratch_.data(), frames);
+               return;
+             }
+          +  if (prefillHold_) {
+          +    if (queued < kHighWater / 2 && now - prefillStart_ < 1.2 && pipe_->bufferedFrames() < 7200) return;
+          +    prefillHold_ = false;
+          +  }
+             if (queued < kHighWater) {
+               const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
+               if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 2d9cdbb..e1b53c0 100644
+          index 2d9cdbb..58617b9 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
           @@ -57,9 +57,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
@@ -657,7 +827,15 @@ jobs:
              NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
                  : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
              const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
-          @@ -86,6 +89,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -74,6 +77,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+           
+             void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
+             void setBoostDb(float db) { leveler_.setBoostDb(db); }
+          +  void setBassDb(float db) { leveler_.setBassDb(db); }
+             // Our station takeover (unlock, name + song text, no game song line, triggers, icon). Set
+             // before start().
+             void setTakeover(bool on) { takeover_ = on; }
+          @@ -86,6 +90,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
              // Wheel triggers on our station (takeover only): L2 previous, R2 next, L2+R2 next channel
              // (TriggerGesture). The handler runs on its own thread, never on the audio one.
              void setOnInput(std::function<void(TriggerGesture::Event)> h) { onInput_ = std::move(h); }
@@ -666,7 +844,7 @@ jobs:
              // The trigger hint line (the game's button glyphs) under the song; off = plain text only.
              void setHint(bool on) { hint_ = on; ++textGen_; }
              // The hint line: L2 / R2 skip; L2+R2 together = the next input (Spotify, music folders).
-          @@ -180,6 +185,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -180,6 +186,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              BlockMapper mapper_;
              std::vector<SigTable> tables_;
              bool allowUnchecked_;
@@ -674,16 +852,17 @@ jobs:
              SigValues sigs_;           // the chosen table
              std::string sigsOrigin_;   // its origin; empty until chosen
              bool sigsRefused_ = false; // no table fits this game: never install
-          @@ -208,6 +214,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -208,6 +215,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
              double nextPoll_ = 0;
              bool wasOpen_ = false;
              std::function<void(TriggerGesture::Event)> onInput_;
           +  void pollGamePause(double now);
           +  std::function<void(bool)> onGamePaused_;
           +  bool gamePaused_ = false, gameClockSeen_ = false;
+          +  bool prefillHold_ = false;  // after resume: wait for the pipeline to fill before feeding the game
           +  uint32_t lastGameMs_ = 0;
           +  int gameClockChanges_ = 0;
-          +  double gameMsChangeT_ = 0, nextGamePausePoll_ = 0;
+          +  double gameMsChangeT_ = 0, nextGamePausePoll_ = 0, prefillStart_ = 0;
              std::atomic<bool> hint_{true};
              void checkHintFile(double now);
              std::string hintOverride_[2];  // guarded by textMu_
