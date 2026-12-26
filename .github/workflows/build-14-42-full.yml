@@ -1845,7 +1845,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..e0d0ab0 100644
+          index 0389891..6e4d36d 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -12,6 +12,7 @@
@@ -2218,12 +2218,12 @@ jobs:
           +  // After a starve (first play, skip, resume), build a small lead before feeding the game ring;
           +  // gives Soloist's first packets time to settle instead of stuttering through empty ticks.
           +  const size_t pipeBuf = onGamePaused_ ? pipe_->bufferedFrames() : 0;
-          +  if (onGamePaused_ && !prefillHold_ && queued == 0 && pipeBuf > 0 && pipeBuf < 7200) {
+          +  if (onGamePaused_ && !prefillHold_ && queued == 0 && pipeBuf > 0 && pipeBuf < kPrefillFrames) {
           +    prefillHold_ = true;
           +    prefillStart_ = now;
           +  }
           +  if (prefillHold_) {
-          +    if (queued < kHighWater / 2 && now - prefillStart_ < 3.0 && pipe_->bufferedFrames() < 7200) return;
+          +    if (queued < kHighWater / 2 && now - prefillStart_ < 3.0 && pipe_->bufferedFrames() < kPrefillFrames) return;
           +    prefillHold_ = false;
           +  }
              if (queued < kHighWater) {
@@ -2335,7 +2335,7 @@ jobs:
                });
              thread_ = std::thread([this] {
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 2d9cdbb..2ec7b05 100644
+          index 2d9cdbb..8729bcf 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
           @@ -34,6 +34,7 @@
@@ -2346,7 +2346,15 @@ jobs:
            #include "../game/station_icon.hpp"
            #include "../game/station_takeover.hpp"
            #include "../game/trigger_gesture.hpp"
-          @@ -57,9 +58,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -49,6 +50,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             static constexpr uint64_t kOffState = 0x1000, kOffRing = 0x4000;
+             static constexpr uint32_t kRingFrames = 16384;  // = mixer.c RING
+             static constexpr uint32_t kHighWater = 48000 * 3 / 10;
+          +  static constexpr uint32_t kPrefillFrames = 48000 / 4;  // 250 ms lead after a start/skip/resume (absorbs jitter)
+             static constexpr uint64_t kModuleBase = GameMemory::kUsualImageBase;  // where most consoles load the eboot
+           
+             // Signature tables in order of preference (e.g. the console's gta6-sigs.txt, then the built-in
+          @@ -57,9 +59,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
              struct SigTable {
                std::string origin;  // for the log
                SigValues values;
@@ -2361,7 +2369,7 @@ jobs:
              NativeSink(GameMemory& mem, GameKernel& kern, SigValues sigs)
                  : NativeSink(mem, kern, std::vector<SigTable>{{"test", std::move(sigs)}}) {}
              const std::string& sigsOrigin() const { return sigsOrigin_; }  // the table in use; empty until chosen
-          @@ -74,24 +78,34 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -74,24 +79,34 @@ class NativeSink final : public PcmSink, public MetadataSink {
            
              void setVolume(int v) { volume_ = v < 0 ? 0 : v > 100 ? 100 : v; gainDirty_ = true; }
              void setBoostDb(float db) { leveler_.setBoostDb(db); }
@@ -2399,7 +2407,7 @@ jobs:
              // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
              // picked up within a second, shown at once in an open wheel (live label).
              static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
-          @@ -180,6 +194,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -180,6 +195,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              BlockMapper mapper_;
              std::vector<SigTable> tables_;
              bool allowUnchecked_;
@@ -2407,7 +2415,7 @@ jobs:
              SigValues sigs_;           // the chosen table
              std::string sigsOrigin_;   // its origin; empty until chosen
              bool sigsRefused_ = false; // no table fits this game: never install
-          @@ -193,12 +208,16 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -193,12 +209,16 @@ class NativeSink final : public PcmSink, public MetadataSink {
              uint32_t hash_ = kStationHash;
              bool takeover_ = false;
              bool songLineOn_ = false;
@@ -2424,7 +2432,7 @@ jobs:
              std::atomic<uint64_t> textGen_{1};
              uint64_t tkTextGen_ = 0;
              std::atomic<int> channels_{1};
-          @@ -208,6 +227,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -208,6 +228,13 @@ class NativeSink final : public PcmSink, public MetadataSink {
              double nextPoll_ = 0;
              bool wasOpen_ = false;
              std::function<void(TriggerGesture::Event)> onInput_;
@@ -2438,7 +2446,7 @@ jobs:
              std::atomic<bool> hint_{true};
              void checkHintFile(double now);
              std::string hintOverride_[2];  // guarded by textMu_
-          @@ -215,17 +241,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -215,17 +242,21 @@ class NativeSink final : public PcmSink, public MetadataSink {
              long long hintStamp_ = -1;
              WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
              std::unique_ptr<WheelRefresh> wr_;
@@ -2491,6 +2499,23 @@ jobs:
           +  virtual void togglePlayPause() {}
            };
            }  // namespace sr
+          diff --git a/src/source/net_source.cpp b/src/source/net_source.cpp
+          index 1683b0e..6b5bf73 100644
+          --- a/src/source/net_source.cpp
+          +++ b/src/source/net_source.cpp
+          @@ -83,9 +83,10 @@ void NetSource::handle(uint8_t type, std::vector<uint8_t>& body, PcmPipeline& pi
+                 }
+                 const size_t whole = n / 4 * 4;
+                 // Live input: keep latency bounded (skips feel immediate, and a PC clock that
+          -      // runs slightly fast can't build up delay). Drop whole chunks past ~250 ms.
+          +      // runs slightly fast can't build up delay). The cap must exceed the sink's 250 ms
+          +      // prefill lead with room for one chunk, so prefill never has to drop frames.
+                 size_t took = 0;
+          -      if (pipe.bufferedFrames() < kRate / 4) took = pipe.pushInput(p, whole);
+          +      if (pipe.bufferedFrames() < kRate / 3) took = pipe.pushInput(p, whole);
+                 if (took < whole) dropped_ += (whole - took) / 4;
+                 carry_.assign(p + whole, p + n);
+                 break;
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
           index f5efbf9..916634a 100644
           --- a/src/source/soloist_link.cpp
