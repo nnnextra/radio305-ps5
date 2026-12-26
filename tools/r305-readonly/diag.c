@@ -409,6 +409,9 @@ int main(int argc, char **argv) {
 #ifdef DIAG_LIVE
 #include <ps5/mdbg.h>
 #endif
+#ifdef DIAG_RADIO_STATE
+#include <ps5/kernel.h>
+#endif
 
 extern int sceKernelGetAppInfo(int pid, void *info);
 
@@ -790,14 +793,35 @@ static int check_state(int pid, uint64_t base, const Table *t, const Map *maps, 
             unsigned char code[32];
             memset(code, 0xa5, sizeof code);
             ++c.reads;
-            const int rc = mdbg_copyout((pid_t)pid, (intptr_t)fn, code, sizeof code);
+            int rc = mdbg_copyout((pid_t)pid, (intptr_t)fn, code, sizeof code);
+            bool moved = false;
+            for (size_t i = 0; i < sizeof code; ++i) if (code[i] != 0xa5) { moved = true; break; }
+            int prot = -1, setrc = -1, rc2 = -1;
+            if (rc == 0 && !moved) {
+                // mdbg_copyout returned 0 without copying on this execute-only page.
+                // Try making the page readable+writable briefly, then restore.
+                prot = kernel_get_vmem_protection(pid, (intptr_t)fn, sizeof code);
+                if (prot >= 0) {
+                    setrc = kernel_set_vmem_protection(pid, (intptr_t)fn, sizeof code, prot | 1 | 2);
+                    if (setrc == 0) {
+                        memset(code, 0xa5, sizeof code);
+                        rc2 = mdbg_copyout((pid_t)pid, (intptr_t)fn, code, sizeof code);
+                        moved = false;
+                        for (size_t i = 0; i < sizeof code; ++i) if (code[i] != 0xa5) { moved = true; break; }
+                    }
+                    kernel_set_vmem_protection(pid, (intptr_t)fn, sizeof code, prot);
+                }
+            } else {
+                moved = (rc == 0 && moved);
+            }
             if (rc != 0) {
-                if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " debugger read failed rc=%d", fn, rc)) return 7;
+                if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " debugger read failed rc=%d", fn, rc2 >= 0 ? rc2 : rc)) return 7;
             } else {
                 char hex[sizeof code * 2 + 1];
                 for (size_t i = 0; i < sizeof code; ++i) snprintf(hex + i * 2, 3, "%02x", code[i]);
-                if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " original8=%s bytes=%s", fn,
-                              !memcmp(code, original8, sizeof original8) ? "yes" : "no", hex)) return 7;
+                if (!log_line("STATE hook target: station_current_track fn=%#" PRIx64 " original8=%s bytes=%s moved=%s prot=%d setrc=%d rc2=%d", fn,
+                              !memcmp(code, original8, sizeof original8) ? "yes" : "no", hex, moved ? "yes" : "no",
+                              prot, setrc, rc2)) return 7;
             }
         }
     }
