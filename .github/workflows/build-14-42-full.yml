@@ -46,6 +46,19 @@ jobs:
       - name: Add PPSA01547 compatibility patch (VM-map base fallback, strict signatures)
         run: |
           cat > "$RUNNER_TEMP/ppsa01547-full.patch" <<'RADIO_FULL_PATCH'
+          diff --git a/CMakeLists.txt b/CMakeLists.txt
+          index c538965..b67543a 100644
+          --- a/CMakeLists.txt
+          +++ b/CMakeLists.txt
+          @@ -75,6 +75,8 @@ add_executable(radio305-core
+           )
+           target_include_directories(radio305-core PRIVATE src)
+           target_compile_definitions(radio305-core PRIVATE SR_VERSION="${SR_VERSION}")
+          +# PPSA01547 compatibility staging: skip the no-track hook (no execute-only code access).
+          +target_compile_definitions(radio305-core PRIVATE RADIO305_NO_HOOK=1)
+           find_package(Threads REQUIRED)
+           target_link_libraries(radio305-core PRIVATE Threads::Threads)
+           
           diff --git a/src/game/block_mapper.cpp b/src/game/block_mapper.cpp
           index 13b2e88..64d7ffe 100644
           --- a/src/game/block_mapper.cpp
@@ -114,7 +127,7 @@ jobs:
            // PS5: finds the eboot.bin process whose title id == titleId. nullptr off-console.
            std::unique_ptr<GameMemory> makePs5GameMemory(const std::string& titleId);
           diff --git a/src/game/ps5_game_memory.cpp b/src/game/ps5_game_memory.cpp
-          index f16785c..f727a7a 100644
+          index f16785c..40e7b2a 100644
           --- a/src/game/ps5_game_memory.cpp
           +++ b/src/game/ps5_game_memory.cpp
           @@ -10,8 +10,11 @@
@@ -129,71 +142,16 @@ jobs:
            #include <vector>
            
            #include "../platform/platform.hpp"
-          @@ -30,7 +33,11 @@
-           
-           #include "kernel_lock.hpp"
-           
-          -extern "C" int sceKernelGetAppInfo(int pid, void* info);
-          +extern "C" {
-          +int sceKernelGetAppInfo(int pid, void* info);
-          +int kernel_proc_getpaddr(int pid, unsigned long vaddr, unsigned long* paddr, unsigned long* plen);
-          +extern unsigned long KERNEL_ADDRESS_DMAP_BASE;
-          +}
-           
-           namespace sr {
-           
-          @@ -62,25 +69,59 @@ void statsTick() {
-             next = ts.tv_sec + 60;
+          @@ -63,6 +66,8 @@ void statsTick() {
            }
            
-          -// mdbg first (a system call, nothing shared), then the SDK's pipe fallback; serialized.
-          +// Physical-page read/write through the kernel DMAP, bypassing the debugger syscall. Needed on
-          +// PS5 14.42/PPSA01547 where mdbg_copyout returns 0 without copying for execute-only pages.
-          +bool physRead(pid_t pid, uint64_t a, void* d, size_t k) {
-          +  unsigned long paddr = 0, plen = 0;
-          +  if (kernel_proc_getpaddr(int(pid), static_cast<unsigned long>(a), &paddr, &plen) != 0 || plen < k) return false;
-          +  return kernel_copyout(static_cast<intptr_t>(KERNEL_ADDRESS_DMAP_BASE + paddr), d, k) == 0;
-          +}
-          +bool physWrite(pid_t pid, uint64_t a, const void* s, size_t k) {
-          +  unsigned long paddr = 0, plen = 0;
-          +  if (kernel_proc_getpaddr(int(pid), static_cast<unsigned long>(a), &paddr, &plen) != 0 || plen < k) return false;
-          +  return kernel_copyin(s, static_cast<intptr_t>(KERNEL_ADDRESS_DMAP_BASE + paddr), k) == 0;
-          +}
-          +
-          +// mdbg first (a system call, nothing shared), then verified physical fallback; serialized.
+           // mdbg first (a system call, nothing shared), then the SDK's pipe fallback; serialized.
+          +// Note: on 14.42 mdbg_copyout can return success without copying on execute-only pages;
+          +// this build avoids execute-only game memory entirely (RADIO305_NO_HOOK).
            bool copyOut(pid_t pid, uint64_t a, void* d, size_t k) {
              std::lock_guard<std::mutex> lk(kernelLock());
              statsTick();
-          -  if (mdbg_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.mdbg, true;
-          -  if (kernel_proc_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.fallback, true;
-          +  if (!k) return true;
-          +  // On 14.42 mdbg_copyout can report success while leaving the buffer untouched (seen on
-          +  // execute-only text pages via the radio-state diagnostic: all 0xA5 sentinel bytes remained).
-          +  auto* p = static_cast<uint8_t*>(d);
-          +  std::memset(p, 0xA5, k);
-          +  if (mdbg_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) {
-          +    bool moved = false;
-          +    for (size_t i = 0; i < k; ++i)
-          +      if (p[i] != 0xA5) { moved = true; break; }
-          +    if (moved) return ++g_stats.mdbg, true;
-          +  }
-          +  if (physRead(pid, a, d, k)) return ++g_stats.fallback, true;
-             return ++g_stats.failed, false;
-           }
-           bool copyIn(pid_t pid, uint64_t a, const void* s, size_t k) {
-             std::lock_guard<std::mutex> lk(kernelLock());
-          -  if (mdbg_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.mdbg, true;
-          -  if (kernel_proc_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.fallback, true;
-          +  if (!k) return true;
-          +  // mdbg first, but verify the write through a physical read before trusting it; the kernel
-          +  // copyin fallback uses the physical page and ignores execute-only/read-only protection.
-          +  if (mdbg_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) {
-          +    uint8_t back[4096];
-          +    if (k <= sizeof back && physRead(pid, a, back, k) && !std::memcmp(back, s, k))
-          +      return ++g_stats.mdbg, true;
-          +  }
-          +  if (physWrite(pid, a, s, k)) return ++g_stats.fallback, true;
-             return ++g_stats.failed, false;
+          @@ -78,9 +83,13 @@ bool copyIn(pid_t pid, uint64_t a, const void* s, size_t k) {
            }
            
            // Same approach as VI-Patch's title_of_pid: scan app info for a "XXXX00000" title id.
@@ -209,7 +167,7 @@ jobs:
              for (size_t i = 0; i + 9 <= sizeof info; i++) {
                size_t k = 0;
                for (; k < 9; k++) {
-          @@ -90,45 +131,181 @@ bool titleOfPid(pid_t pid, char out[16]) {
+          @@ -90,45 +99,181 @@ bool titleOfPid(pid_t pid, char out[16]) {
                if (k == 9) {
                  std::memcpy(out, info + i, 9);
                  out[9] = 0;
@@ -407,7 +365,7 @@ jobs:
                }
                pid_ = found > 0 && base_ && basePid_ == found ? found : -1;  // too early in its start: next time
                return pid_ > 0;
-          @@ -167,6 +344,7 @@ class Ps5GameMemory final : public GameMemory {
+          @@ -167,6 +312,7 @@ class Ps5GameMemory final : public GameMemory {
              uint64_t base_ = 0;
              pid_t seenPid_ = -1;
              time_t seenAt_ = 0;
@@ -415,6 +373,60 @@ jobs:
            };
            
            }  // namespace
+          diff --git a/src/game/station_takeover.cpp b/src/game/station_takeover.cpp
+          index 57d0d57..4bead8f 100644
+          --- a/src/game/station_takeover.cpp
+          +++ b/src/game/station_takeover.cpp
+          @@ -212,7 +212,9 @@ StationTakeover::Status StationTakeover::step(double now) {
+             songChanged_ = false;
+             if (status == Status::Active) songChanged_ = songLine_->step(now, st_, hook_);
+             else if (songLine_->ours()) {
+          +#ifndef RADIO305_NO_HOOK
+               hook_.suppress(st_, true);
+          +#endif
+               songLine_->restore();
+             }
+             const bool showLine = status == Status::Active && songLine_->ours();
+          @@ -264,6 +266,10 @@ StationTakeover::Status StationTakeover::stepStation(double now) {
+             }
+             st_ = g.station;
+           
+          +#ifdef RADIO305_NO_HOOK
+          +  // 2. on the wheel (no-track hook disabled: avoid execute-only code access on 14.42)
+          +  if (g.index >= int(g.wheel) && !unlock(g)) return active_ = false, Status::Waiting;
+          +#else
+             // 1. Is someone else (VI-Patch) managing the radio's song line? Then the station is theirs.
+             const NoTrackHook::Entry e = hook_.entry();
+             if (e == NoTrackHook::Entry::Foreign) {
+          @@ -287,6 +293,7 @@ StationTakeover::Status StationTakeover::stepStation(double now) {
+               }
+               if (e != NoTrackHook::Entry::Ours) logf("takeover: no-track hook on for station %#llx", (unsigned long long)g.station);
+             }
+          +#endif
+             // 4. our text: the lookup (in slices, above) at start, now and then, and when an object went
+             if (!scan_.running() && now >= nextScan_) nextScan_ = now + (scan_.begin(m_, a_.text, hash_) ? kRescanS : 5);
+             if (!s_.nText) return wait("looking up the station's name text"), Status::Waiting;
+          @@ -340,14 +347,20 @@ bool StationTakeover::release(const Mgr& g) {
+           void StationTakeover::undo(double wheelWaitS, const std::function<void(double)>& sleepFor) {
+             if (aside_ || !loaded_) return;
+             if (songLine_) {
+          +#ifndef RADIO305_NO_HOOK
+               hook_.suppress(st_, true);
+          +#endif
+               if (!songLine_->restore()) logf("takeover: song line restore incomplete; recovery state kept");
+               songLayout_ = false;
+             }
+             const int back = restoreText();
+             std::string why;
+          +#ifdef RADIO305_NO_HOOK
+          +  const char* hook = "disabled (no execute-only access)";
+          +#else
+             const char* hook = "was not on";
+             if (hook_.entry() == NoTrackHook::Entry::Ours) hook = hook_.remove(&why) ? "removed" : "could not be removed: ";
+          +#endif
+             logf("takeover: name text back on %d of %u object(s); no-track hook %s%s", back, s_.nText, hook, why.c_str());
+             if (s_.unlocked) {
+               Mgr g;
           diff --git a/src/main.cpp b/src/main.cpp
           index 8318b40..815a0dc 100644
           --- a/src/main.cpp
@@ -600,6 +612,7 @@ jobs:
           git apply "$RUNNER_TEMP/ppsa01547-full.patch"
           grep -q 'PPSA01547' src/game/game_memory.hpp
           ! grep -q 'RADIO305_DRY_RUN=1\|RADIO305_MAP_ONLY=1' CMakeLists.txt
+          grep -q 'RADIO305_NO_HOOK=1' CMakeLists.txt
 
       - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
         run: scripts/fetch-mbedtls.sh
