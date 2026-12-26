@@ -1,0 +1,92 @@
+name: Radio 305 - 14.42 live fingerprint diagnostic
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-14-42-live-fingerprint.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+      LLVM_CONFIG: /usr/bin/llvm-config-18
+    steps:
+      - name: Check out diagnostic source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Test the metadata parser and mapping checks
+        working-directory: tools/r305-readonly
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -DDIAG_HOST_TEST diag.c -o "$RUNNER_TEMP/diag-host-test"
+          "$RUNNER_TEMP/diag-host-test"
+
+      - name: Check out pinned SDK
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: ${{ env.SDK_COMMIT }}
+          path: sdk-src
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18 make wget xz-utils
+
+      - name: Build pinned SDK
+        working-directory: sdk-src
+        run: |
+          test "$(git rev-parse HEAD)" = "$SDK_COMMIT"
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          mkdir -p "$PS5_PAYLOAD_SDK"
+          make DESTDIR="$PS5_PAYLOAD_SDK" install
+          test -x "$PS5_PAYLOAD_SDK/bin/prospero-clang"
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
+
+      - name: Cross-compile debugger-read-only fingerprint diagnostic (no mixer or launcher)
+        run: |
+          mkdir -p diagnostic-release
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -DDIAG_LIVE_CHECKS \
+            -ffile-prefix-map="$PWD/=" -Wl,--build-id=md5 \
+            -o diagnostic-release/radio305-live-fingerprint.elf tools/r305-readonly/diag.c -lkernel
+          cp tools/r305-readonly/diag.c diagnostic-release/
+          test -s diagnostic-release/radio305-live-fingerprint.elf
+          llvm-readelf-18 -h diagnostic-release/radio305-live-fingerprint.elf
+          cp sdk-src/LICENSE diagnostic-release/SDK-COPYING.txt
+          cat > diagnostic-release/README.txt <<'INFO'
+          Experimental one-shot live fingerprint diagnostic for PPSA01547.
+          It is not Radio 305, not an installer, and does not play audio.
+          It reads the existing /data/radio305/gta6-sigs.txt, uses process and
+          VM metadata, validates the exact known ELF layout and 24 address pairs,
+          then uses the SDK debugger copyout wrapper for up to six small reads.
+          That wrapper temporarily changes the diagnostic process's own kernel
+          credentials. It never writes game memory, installs a hook, contacts
+          the network, retries a failed read or invokes direct kernel fallback.
+          This build has not been tested on physical hardware. Crashes remain
+          possible, including at SDK startup or during credential changes.
+          Do not run alongside Kstuff, Radio 305 or other game patches.
+          Run once with the game already in stable gameplay after a successful
+          jailbreak. If the console or game crashes, stop rather than retry.
+          It exits on the first mismatch or read failure. Full match means
+          the 24 rebased pointers were verified, NOT that audio hooks are safe.
+          Log: /data/radio305/live-fingerprint.log
+          INFO
+          printf '\nDiagnostic source commit: %s\nSDK commit: %s\n' "$GITHUB_SHA" "$SDK_COMMIT" >> diagnostic-release/README.txt
+          printf 'Diagnostic source: https://github.com/%s/tree/%s/tools/r305-readonly\nSDK source: https://github.com/ps5-payload-dev/sdk/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$SDK_COMMIT" >> diagnostic-release/README.txt
+          (cd diagnostic-release && sha256sum radio305-live-fingerprint.elf diag.c README.txt SDK-COPYING.txt > SHA256SUMS && sha256sum --check SHA256SUMS)
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: radio305-live-fingerprint-14.42
+          path: diagnostic-release/
+          if-no-files-found: error
