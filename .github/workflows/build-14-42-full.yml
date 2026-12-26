@@ -2423,7 +2423,7 @@ jobs:
            };
            }  // namespace sr
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
-          index f5efbf9..d866a20 100644
+          index f5efbf9..d9feae0 100644
           --- a/src/source/soloist_link.cpp
           +++ b/src/source/soloist_link.cpp
           @@ -4,6 +4,7 @@
@@ -2482,12 +2482,13 @@ jobs:
            }
            
            void SoloistLink::command(const char* name) {
-          @@ -111,6 +121,70 @@ void SoloistLink::command(const char* name) {
+          @@ -111,6 +121,77 @@ void SoloistLink::command(const char* name) {
              wsSend(fd_, 1, std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
            }
            
           +void SoloistLink::activateDevice() {
           +  wantActive_.store(true);
+          +  wantPlay_.store(true);  // if Spotify is paused, play once the device is active
           +  command("activate");
           +}
           +
@@ -2531,18 +2532,24 @@ jobs:
           +      if (fd >= 0) {
           +        if (now >= nextPingMs_) {
           +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"get_auth_state\"}");
-          +          nextPingMs_ = now + 2000;
+          +          nextPingMs_ = now + 1500;
           +        }
           +        if (loggedIn_.load() && !active_.load() && (autoConnect_ || wantActive_.load()) && now >= nextActivateMs_) {
           +          logf("soloist: device inactive: asking Spotify to activate this console");
           +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"activate\"}");
           +          nextActivateMs_ = now + 5000;
           +        }
+          +        if (loggedIn_.load() && active_.load() && statusKnown_.load() && paused_.load() && wantPlay_.load() &&
+          +            now >= nextPlayMs_) {
+          +          logf("soloist: resuming playback after connect/reconnect");
+          +          wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"play\"}");
+          +          nextPlayMs_ = now + 3000;
+          +        }
           +      }
           +    }
           +    if (fd >= 0) {
           +      const uint64_t lr = lastRxMs_.load();
-          +      if (lr && now > lr && now - lr > 10000 && (lastKillMs_ == 0 || now - lastKillMs_ > 15000)) {
+          +      if (lr && now > lr && now - lr > 5000 && (lastKillMs_ == 0 || now - lastKillMs_ > 15000)) {
           +        lastKillMs_ = now;
           +        restartUnresponsive();
           +      }
@@ -2553,7 +2560,7 @@ jobs:
            void SoloistLink::fetchCover(std::string url) {
              if (url.empty() || url == lastCover_) return;
              if (dns_.empty()) {
-          @@ -159,14 +233,19 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -159,14 +240,19 @@ void SoloistLink::handle(const std::string& text) {
              if (type == "auth_state") {
                const bool in = m.value("logged_in", false);
                setLink(in ? SourceLink::Ready : SourceLink::SignedOut);
@@ -2573,7 +2580,19 @@ jobs:
              if (st.contains("item") && st["item"].is_object()) {
                const json& item = st["item"];
                const json deco = item.contains("decorations") && item["decorations"].is_object() ? item["decorations"] : json::object();
-          @@ -272,6 +351,7 @@ void SoloistLink::run() {
+          @@ -200,6 +286,11 @@ void SoloistLink::handle(const std::string& text) {
+               if ((s == "playing" || s == "paused" || s == "idle") && s != lastStatus_) {
+                 logf("soloist: status %s", s.c_str());
+                 lastStatus_ = s;
+          +      statusKnown_.store(true);
+          +      playing_.store(s == "playing");
+          +      paused_.store(s == "paused");
+          +      if (s == "playing") wantPlay_.store(false);
+          +      if (s == "idle") wantPlay_.store(false);
+                 for (auto* sink : meta_) sink->onPlaybackState(s == "playing");
+                 if (s == "idle" && !lastKey_.empty()) {  // nothing loaded any more: no stale song on the wheel
+                   lastKey_.clear(), lastCover_.clear();  // (the next song brings its cover again)
+          @@ -272,6 +363,7 @@ void SoloistLink::run() {
                }
                logf("soloist: connected to %s:%u", host_.c_str(), port_);
                lastFail = 0;
@@ -2581,7 +2600,7 @@ jobs:
                setLink(SourceLink::Ready);  // (an auth_state saying otherwise follows)
                std::string msg;
                while (running_) {
-          @@ -296,6 +376,7 @@ void SoloistLink::run() {
+          @@ -296,6 +388,7 @@ void SoloistLink::run() {
                  if (h[1] & 0x80)
                    for (size_t i = 0; i < data.size(); ++i) data[i] = char(uint8_t(data[i]) ^ mk[i % 4]);
                  const uint8_t op = h[0] & 0x0f;
@@ -2589,16 +2608,21 @@ jobs:
                  if (op == 8) break;
                  if (op == 9) {
                    std::lock_guard<std::mutex> lk(wsMx_);
-          @@ -318,6 +399,7 @@ void SoloistLink::run() {
+          @@ -318,6 +411,12 @@ void SoloistLink::run() {
                  std::lock_guard<std::mutex> lk(wsMx_);
                  fd_ = -1;
                }
+          +    const bool wasPlaying = playing_.load();
           +    lastRxMs_.store(0);
+          +    statusKnown_.store(false);
+          +    playing_.store(false);
+          +    paused_.store(false);
+          +    if (wasPlaying && running_) wantPlay_.store(true);  // resume the song after reconnecting
                close(fd);
                logf("soloist: disconnected; retrying");
                lastStatus_.clear();  // its status is asked for again on the next connection
           diff --git a/src/source/soloist_link.hpp b/src/source/soloist_link.hpp
-          index bd47ffb..73d31fd 100644
+          index bd47ffb..7b6152c 100644
           --- a/src/source/soloist_link.hpp
           +++ b/src/source/soloist_link.hpp
           @@ -4,7 +4,10 @@
@@ -2629,7 +2653,7 @@ jobs:
            
             private:
              void run();
-          @@ -37,15 +42,24 @@ class SoloistLink final : public Controllable {
+          @@ -37,15 +42,25 @@ class SoloistLink final : public Controllable {
              void command(const char* name);
              void fetchCover(std::string url);
              void setLink(SourceLink l);  // to the sinks, on change
@@ -2649,9 +2673,10 @@ jobs:
           +  bool autoConnect_ = true;
           +  bool deviceKnown_ = false;
           +  std::atomic<bool> loggedIn_{false}, active_{false}, wantActive_{false};
+          +  std::atomic<bool> statusKnown_{false}, playing_{false}, paused_{false}, wantPlay_{false};
           +  std::atomic<uint64_t> lastRxMs_{0};
           +  std::string deviceName_, lastNotifiedName_;
-          +  uint64_t nextPingMs_ = 0, nextActivateMs_ = 0, lastKillMs_ = 0;  // health thread only
+          +  uint64_t nextPingMs_ = 0, nextActivateMs_ = 0, nextPlayMs_ = 0, lastKillMs_ = 0;  // health thread only
              std::string lastKey_, lastStatus_, lastCover_;
              SourceLink link_ = SourceLink::Ready;  // run() thread; starts at Connecting
              // Cover downloads run detached (a dead network can hold one for ~30 s, which must not hold up a
