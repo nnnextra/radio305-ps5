@@ -651,7 +651,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..1eac473 100644
+          index 0389891..e8c7e16 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -848,8 +848,8 @@ jobs:
              }
           +  // After a starve (first play, skip, resume), build a small lead before feeding the game ring;
           +  // gives Soloist's first packets time to settle instead of stuttering through empty ticks.
-          +  const size_t pipeBuf = pipe_->bufferedFrames();
-          +  if (!prefillHold_ && queued == 0 && pipeBuf > 0 && pipeBuf < 7200) {
+          +  const size_t pipeBuf = onGamePaused_ ? pipe_->bufferedFrames() : 0;
+          +  if (onGamePaused_ && !prefillHold_ && queued == 0 && pipeBuf > 0 && pipeBuf < 7200) {
           +    prefillHold_ = true;
           +    prefillStart_ = now;
           +  }
