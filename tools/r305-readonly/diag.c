@@ -142,6 +142,68 @@ static bool mapped(const Map *maps, size_t n, uint64_t base, uint64_t rel,
     return false;
 }
 
+// Layout from the user's newer PPSA01547 ELF program headers, rounded where
+// the loader maps whole 16 KiB pages. Only metadata, not game code or data.
+#define TEXT_END UINT64_C(0x8ecc000)
+#define RODATA_END UINT64_C(0x9e28000)
+#define RELRO_END UINT64_C(0xa34c000)
+#define EXPECTED_BSS_END UINT64_C(0xe6e1da8)
+#define ENTRY_OFFSET UINT64_C(0x421af60)
+
+static int map_order(const void *a, const void *b) {
+    const Map *x=a,*y=b;
+    return (x->lo>y->lo)-(x->lo<y->lo);
+}
+
+// A range may be split into adjacent maps. Accept complete coverage only;
+// no holes, no relocation guesses, and no access to the memory itself.
+static bool mapped_span(const Map *maps,size_t n,uint64_t base,uint64_t from,
+                        uint64_t to,unsigned need,unsigned forbid) {
+    if (!base || base>=USER_LIMIT || to<=from || to>USER_LIMIT-base) return false;
+    uint64_t cursor=base+from,stop=base+to;
+    for (size_t i=0;i<n;i++) {
+        const Map *m=&maps[i];
+        if (!valid_map(m)) return false;
+        if (m->hi<=cursor) continue;
+        if (m->lo>cursor) return false; // sorted list: gap, fail closed
+        if ((m->prot&need)!=need || (m->prot&forbid)) continue;
+        cursor=m->hi;
+        if (cursor>=stop) return true;
+    }
+    return false;
+}
+
+typedef struct {size_t text,rodata,relro,data,complete;uint64_t base;} LayoutResult;
+
+// The eboot mapping is unnamed on some PS5 firmware. Use the entire known
+// ELF segment geometry, not a fixed image base or largest-map guess. The
+// result is only a candidate for metadata validation, never a patch address.
+static LayoutResult find_layout(Map *maps,size_t n,uint64_t image_end) {
+    LayoutResult r={0};
+    if (image_end!=EXPECTED_BSS_END || !n || n>MAX_MAPS) return r;
+    qsort(maps,n,sizeof *maps,map_order);
+    for (size_t i=0;i<n;i++) if (!valid_map(&maps[i])) return r;
+    for (size_t i=0;i<n;i++) {
+        uint64_t b=maps[i].lo;
+        if (!b || (b&0x3fff) || !(maps[i].prot&X) ||
+            b>=USER_LIMIT-image_end || (i && maps[i-1].lo==b)) continue;
+        if (!mapped_span(maps,n,b,0,TEXT_END,X,W)) continue;
+        if (!mapped(maps,n,b,ENTRY_OFFSET,1,X)) continue;
+        ++r.text;
+        if (!mapped_span(maps,n,b,TEXT_END,RODATA_END,R,X)) continue;
+        ++r.rodata;
+        if (!mapped_span(maps,n,b,RODATA_END,RELRO_END,R,X)) continue;
+        ++r.relro;
+        if (!mapped_span(maps,n,b,RELRO_END,image_end,R,X)) continue;
+        ++r.data;
+        if (!mapped(maps,n,b,image_end-1,1,W)) continue;
+        ++r.complete;
+        r.base=b;
+    }
+    if (r.complete!=1) r.base=0;
+    return r;
+}
+
 #ifdef DIAG_HOST_TEST
 #include <assert.h>
 static FILE *sample(bool duplicate, bool bad_target, unsigned count) {
@@ -179,6 +241,37 @@ int main(int argc, char **argv) {
     assert(!find_base(m,2,t.end,&base));
     m[0].eboot=false; m[1].eboot=false;
     assert(!find_base(m,2,t.end,&base));
+    // Model anonymous, split, execute-only text followed by R/RELRO and RW.
+    const uint64_t b=UINT64_C(0x100000000), b2=UINT64_C(0x200000000);
+    Map layout[]={
+        {b,b+TEXT_END/2,0,X,false},
+        {b+TEXT_END/2,b+TEXT_END,0,X,false},
+        {b+TEXT_END,b+RODATA_END,0,R,false},
+        {b+RODATA_END,b+RELRO_END,0,R,false},
+        {b+RELRO_END,b+EXPECTED_BSS_END+0x2000,0,R|W,false}
+    };
+    LayoutResult result=find_layout(layout,5,EXPECTED_BSS_END);
+    assert(result.complete==1 && result.base==b);
+    assert(!find_layout(layout,5,EXPECTED_BSS_END-1).base);
+    layout[1].lo+=0x4000;
+    assert(!find_layout(layout,5,EXPECTED_BSS_END).base);
+    layout[1].lo-=0x4000;
+    layout[2].prot=X;
+    assert(!find_layout(layout,5,EXPECTED_BSS_END).base);
+    layout[2].prot=R;
+    layout[4].prot=R;
+    assert(!find_layout(layout,5,EXPECTED_BSS_END).base);
+    layout[4].prot=R|W;
+    Map double_layout[10];
+    memcpy(double_layout,layout,sizeof layout);
+    for (size_t i=0;i<5;i++) {
+        double_layout[i+5]=layout[i];
+        double_layout[i+5].lo+=b2-b;
+        double_layout[i+5].hi+=b2-b;
+    }
+    result=find_layout(double_layout,10,EXPECTED_BSS_END);
+    assert(result.complete==2 && !result.base);
+    puts("PASS: anonymous split-text layout, wrong version, gap, protections, and duplicate-layout rejection");
     assert(remove("diag-host-input.tmp") == 0);
     if (argc == 2) {
         f = fopen(argv[1], "r"); assert(f && parse_table(f, &t)); fclose(f);
@@ -326,7 +419,7 @@ static Map *get_maps(int pid,size_t *count) {
 }
 
 static int run(void) {
-    if (!log_line("BEGIN metadata-only diagnostic v1; time=%lld; own PID=%d; no game-memory access",
+    if (!log_line("BEGIN metadata-only diagnostic v2; time=%lld; own PID=%d; no game-memory access",
                   (long long)time(NULL),(int)getpid())) return 1;
     FILE *f=fopen(TABLE,"r");
     if (!f) {log_line("STOP signature file unavailable: errno=%d",errno);return 2;}
@@ -355,13 +448,52 @@ static int run(void) {
             free(maps);return 4;
         }
     }
-    uint64_t base;
-    if (!find_base(maps,n,t.end,&base)) {
+    uint64_t named_base=0;
+    bool named_unique=find_base(maps,n,t.end,&named_base);
+    LayoutResult layout=find_layout(maps,n,t.end);
+    if (!log_line("ELF layout candidates: text=%zu read-only=%zu relro=%zu data=%zu complete=%zu (named=%zu)",
+                  layout.text,layout.rodata,layout.relro,layout.data,layout.complete,named)) {
+        free(maps);return 5;
+    }
+    if (!layout.base || (named_unique && named_base!=layout.base)) {
+        // Log a bounded summary of the largest executable regions for offline
+        // comparison, without reading the actual memory or unrelated processes.
+        uint64_t max=UINT64_MAX,last_lo=0;
+        for (unsigned rank=0;rank<12;rank++) {
+            const Map *best=NULL;
+            for(size_t i=0;i<n;i++) {
+                const Map *m=&maps[i];
+                uint64_t len=m->hi-m->lo;
+                if (!(m->prot&X) || len>max || (len==max && m->lo<=last_lo)) continue;
+                if (!best || len>best->hi-best->lo || (len==best->hi-best->lo && m->lo<best->lo)) best=m;
+            }
+            if(!best)break;
+            max=best->hi-best->lo;last_lo=best->lo;
+            if(!log_line("Largest X map #%u: %#" PRIx64 "-%#" PRIx64 " size=%#" PRIx64 " prot=%#x offset=%#" PRIx64,
+                         rank+1,best->lo,best->hi,max,best->prot,best->fileoff)) {
+                free(maps);return 5;
+            }
+            if(rank==0) {
+                unsigned shown=0;
+                for(size_t i=0;i<n && shown<12;i++) {
+                    const Map *m=&maps[i];
+                    if(m->lo<best->hi)continue;
+                    if(m->lo-best->hi>EXPECTED_BSS_END)break;
+                    shown++;
+                    if(!log_line("Following map: %#" PRIx64 "-%#" PRIx64 " prot=%#x offset=%#" PRIx64,
+                                 m->lo,m->hi,m->prot,m->fileoff)) {
+                        free(maps);return 5;
+                    }
+                }
+            }
+        }
         free(maps);
-        log_line("STOP no unique executable eboot mapping at file offset zero (named=%zu); no guessed base",named);
+        log_line("STOP no unique matching image layout or named/layout disagreement; no guessed base");
         return 5;
     }
-    if (!log_line("Candidate image base=%#" PRIx64 " (map-derived, not independently confirmed)",base)) {
+    uint64_t base=layout.base;
+    if (!log_line("Candidate image base=%#" PRIx64 " (unique ELF layout; %s; not live-pointer confirmed)",
+                  base,named_unique?"named map agrees":"unnamed executable maps")) {
         free(maps);return 5;
     }
     size_t slots=0,targets=0,keys=0;
