@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Radio 305 PPSA01547 metadata-only diagnostic, experimental.
-// No game memory reads or writes, hooks, pointer dereferences, watchdog or network.
+// Default: no game-memory access. DIAG_LIVE_CHECKS: bounded SDK debugger reads only.
+// Neither mode installs hooks, writes game memory, starts a watchdog or contacts the network.
 // The PS5 SDK's normal loader runtime still initializes its own privileges.
 #include <errno.h>
 #include <inttypes.h>
@@ -13,7 +14,11 @@
 
 #define TITLE "PPSA01547"
 #define TABLE "/data/radio305/gta6-sigs.txt"
+#ifdef DIAG_LIVE_CHECKS
+#define LOG "/data/radio305/live-fingerprint.log"
+#else
 #define LOG "/data/radio305/readonly-diagnostic.log"
+#endif
 #define CHECKS 24u
 #define MAX_OFFSET UINT64_C(0x40000000)
 #define USER_LIMIT UINT64_C(0x0000800000000000)
@@ -204,6 +209,55 @@ static LayoutResult find_layout(Map *maps,size_t n,uint64_t image_end) {
     return r;
 }
 
+#if defined(DIAG_HOST_TEST) || defined(DIAG_LIVE_CHECKS)
+#define MAX_READ 64u
+#define MAX_BATCHES CHECKS
+// Bound the live variant to the exact fingerprint-pair metadata previously
+// generated from the user's supplied ELF. This is an accidental-mixup guard,
+// not a cryptographic authenticity claim.
+#define EXPECTED_PAIR_ID UINT64_C(0x0a33414ac46f3d6e)
+typedef struct { size_t first,count,bytes;uint64_t offset; } ReadBatch;
+typedef struct { Check checks[CHECKS];ReadBatch batch[MAX_BATCHES];size_t count; } ReadPlan;
+
+static int check_order(const void *a,const void *b) {
+    const Check *x=a,*y=b;
+    return (x->at>y->at)-(x->at<y->at);
+}
+static uint64_t pair_id(const ReadPlan *p) {
+    uint64_t h=UINT64_C(0xcbf29ce484222325);
+    for(size_t i=0;i<CHECKS;i++) {
+        uint64_t v[2]={p->checks[i].at,p->checks[i].target};
+        for(size_t j=0;j<2;j++)
+            for(unsigned b=0;b<8;b++) {
+                h^=(v[j]>>(8*b))&0xff;
+                h*=UINT64_C(0x100000001b3);
+            }
+    }
+    return h;
+}
+static bool make_plan(const Table *t,ReadPlan *p) {
+    if(t->count!=CHECKS)return false;
+    memset(p,0,sizeof *p);
+    memcpy(p->checks,t->checks,sizeof p->checks);
+    qsort(p->checks,CHECKS,sizeof p->checks[0],check_order);
+    for(size_t i=0;i<CHECKS;i++) {
+        uint64_t at=p->checks[i].at, target=p->checks[i].target;
+        if((at&7) || at>=t->end || t->end-at<8 ||
+           target>=t->end || !target || (i && p->checks[i-1].at==at))
+            return false;
+        ReadBatch *b=p->count?&p->batch[p->count-1]:NULL;
+        if(!b || at-b->offset>MAX_READ-8 || (at>>12)!=(b->offset>>12)) {
+            if(p->count>=MAX_BATCHES)return false;
+            b=&p->batch[p->count++];
+            *b=(ReadBatch){i,0,0,at};
+        }
+        b->count++;
+        b->bytes=(size_t)(at-b->offset+8);
+    }
+    return true;
+}
+#endif
+
 #ifdef DIAG_HOST_TEST
 #include <assert.h>
 static FILE *sample(bool duplicate, bool bad_target, unsigned count) {
@@ -272,10 +326,23 @@ int main(int argc, char **argv) {
     result=find_layout(double_layout,10,EXPECTED_BSS_END);
     assert(result.complete==2 && !result.base);
     puts("PASS: anonymous split-text layout, wrong version, gap, protections, and duplicate-layout rejection");
+    ReadPlan plan;
+    assert(make_plan(&t,&plan) && plan.count==3);
+    assert(pair_id(&plan)!=EXPECTED_PAIR_ID);
+    for(size_t i=0;i<plan.count;i++) assert(plan.batch[i].bytes<=MAX_READ);
+    t.checks[1].at=t.checks[0].at;
+    assert(!make_plan(&t,&plan));
+    f=sample(false,false,CHECKS);assert(parse_table(f,&t));fclose(f);
+    t.checks[0].at=0xff8;t.checks[1].at=0x1000;
+    assert(make_plan(&t,&plan));
+    assert(plan.batch[0].bytes==8 && plan.batch[1].offset==0x1000);
+    puts("PASS: sorted bounded batches, duplicate rejection and 4 KiB boundary separation");
     assert(remove("diag-host-input.tmp") == 0);
     if (argc == 2) {
         f = fopen(argv[1], "r"); assert(f && parse_table(f, &t)); fclose(f);
-        puts("PASS: supplied signature table parses");
+        assert(make_plan(&t,&plan) && pair_id(&plan)==EXPECTED_PAIR_ID);
+        assert(plan.count==6);
+        printf("PASS: supplied signature table matches pair identity; %zu bounded batches\n",plan.count);
     }
     puts("PASS: table parsing, duplicate/missing/excess checks, range and permission validation, ambiguous/missing base");
     return 0;
@@ -289,6 +356,9 @@ int main(int argc, char **argv) {
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#ifdef DIAG_LIVE_CHECKS
+#include <ps5/mdbg.h>
+#endif
 
 extern int sceKernelGetAppInfo(int pid, void *info);
 
@@ -418,9 +488,72 @@ static Map *get_maps(int pid,size_t *count) {
     return maps;
 }
 
+#ifdef DIAG_LIVE_CHECKS
+// Deliberately use only the existing SDK debugger copyout wrapper. It
+// temporarily changes this diagnostic process's own credentials internally;
+// there is no game write, direct kernel-memory helper, fallback, or retry.
+static int check_live(int pid,uint64_t base,const Table *t,const Map *maps,size_t n) {
+    ReadPlan plan;
+    if(!make_plan(t,&plan) || pair_id(&plan)!=EXPECTED_PAIR_ID) {
+        log_line("STOP live check: table pair identity does not match this build");
+        return 7;
+    }
+    for(size_t i=0;i<plan.count;i++) {
+        const ReadBatch *b=&plan.batch[i];
+        if(!mapped(maps,n,base,b->offset,b->bytes,R) ||
+           (b->bytes>MAX_READ) ||
+           ((base+b->offset)>>12)!=((base+b->offset+b->bytes-1)>>12)) {
+            log_line("STOP live check: batch %zu not entirely inside a readable map/page",i+1);
+            return 7;
+        }
+    }
+    if(!log_line("LIVE stage: %u pointer checks in at most %zu bounded debugger reads; no fallback or writes",CHECKS,plan.count))return 7;
+    size_t passed=0;
+    for(size_t i=0;i<plan.count;i++) {
+        const ReadBatch *b=&plan.batch[i];
+        unsigned char info[256]={0};
+        if(!log_line("BEGIN live batch %zu/%zu (PID %d, offset=%#" PRIx64 ", %zu bytes)",i+1,plan.count,pid,b->offset,b->bytes))
+            return 7;
+        if(sceKernelGetAppInfo(pid,info) || !is_title(info,sizeof info)) {
+            log_line("STOP game identity changed/unavailable before debugger read");
+            return 7;
+        }
+        if(!log_line("BEGIN mdbg_copyout batch %zu",i+1))return 7;
+        unsigned char bytes[MAX_READ];
+        memset(bytes,0xa5,sizeof bytes);
+        int rc=mdbg_copyout((pid_t)pid,(intptr_t)(base+b->offset),bytes,b->bytes);
+        if(!log_line("RETURN mdbg_copyout batch %zu rc=%d",i+1,rc))return 7;
+        if(rc!=0) {
+            log_line("STOP debugger read failed, %zu/%u confirmed; no retry/fallback",passed,CHECKS);
+            return 8;
+        }
+        for(size_t k=0;k<b->count;k++) {
+            const Check *c=&plan.checks[b->first+k];
+            uint64_t got;
+            memcpy(&got,bytes+(size_t)(c->at-b->offset),sizeof got);
+            uint64_t want=base+c->target;
+            if(!log_line("LIVE %s check offset=%#" PRIx64 " got=%#" PRIx64 " expected=%#" PRIx64,
+                         got==want?"OK":"MISMATCH",c->at,got,want))return 7;
+            if(got!=want) {
+                log_line("STOP fingerprint mismatch, %zu/%u confirmed; no more reads",passed,CHECKS);
+                return 9;
+            }
+            passed++;
+        }
+    }
+    if(!log_line("SUMMARY live fingerprint: %zu/%u matched; no game writes or hook installed",passed,CHECKS))return 7;
+    return passed==CHECKS?0:9;
+}
+#endif
+
 static int run(void) {
+#ifdef DIAG_LIVE_CHECKS
+    if (!log_line("BEGIN live-fingerprint diagnostic v1; time=%lld; own PID=%d; SDK debugger reads only, no game writes",
+                  (long long)time(NULL),(int)getpid())) return 1;
+#else
     if (!log_line("BEGIN metadata-only diagnostic v2; time=%lld; own PID=%d; no game-memory access",
                   (long long)time(NULL),(int)getpid())) return 1;
+#endif
     FILE *f=fopen(TABLE,"r");
     if (!f) {log_line("STOP signature file unavailable: errno=%d",errno);return 2;}
     Table t;
@@ -510,11 +643,23 @@ static int run(void) {
         if (!log_line("MAP %s %s (offset=%#" PRIx64 ")",ok?"OK":"MISS",k->name,k->offset)) {free(maps);return 5;}
     }
     bool tail=mapped(maps,n,base,t.end-1,1,W);
-    free(maps);
     if (!log_line("SUMMARY map coverage only: %zu/%zu fingerprint locations, %zu/%zu code targets, %zu/8 keys, bss-end %s",
-                  slots,t.count,targets,t.count,keys,tail?"mapped writable":"not confirmed")) return 5;
+                  slots,t.count,targets,t.count,keys,tail?"mapped writable":"not confirmed")) {
+        free(maps);return 5;
+    }
+    bool coverage=slots==t.count && targets==t.count && keys==8 && tail;
+#ifdef DIAG_LIVE_CHECKS
+    if(!coverage) {
+        free(maps);log_line("STOP incomplete map coverage, no live reads");return 6;
+    }
+    int rc=check_live(pid,base,&t,maps,n);
+    free(maps);
+    return rc;
+#else
+    free(maps);
     if (!log_line("END. No live pointers read; no game writes; NOT a runtime fingerprint pass; no hook installed.")) return 5;
-    return (slots==t.count && targets==t.count && keys==8 && tail)?0:6;
+    return coverage?0:6;
+#endif
 }
 
 int main(void) {
