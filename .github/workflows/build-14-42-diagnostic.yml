@@ -1,0 +1,286 @@
+name: Radio 305 - 14.42 game-discovery diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+      RADIO_COMMIT: a9303aa68ea7e24f3fa6a4a517a1a41e6a5c4123
+      LLVM_CONFIG: /usr/bin/llvm-config-18
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: radio305
+    steps:
+      # Use follow-game-and-flush at a fixed commit.
+      - name: Check out Radio 305 compatibility source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: asierdeltoya/radio305-ps5
+          ref: ${{ env.RADIO_COMMIT }}
+          path: radio305
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Check out the upstream SDK with 14.42 support
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: ${{ env.SDK_COMMIT }}
+          path: sdk-src
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Add bounded game-discovery diagnostic logging
+        run: |
+          test "$(git rev-parse HEAD)" = "$RADIO_COMMIT"
+          cat > "$RUNNER_TEMP/game-discovery.patch" <<'RADIO_DIAGNOSTIC_PATCH'
+          --- a/src/game/ps5_game_memory.cpp
+          +++ b/src/game/ps5_game_memory.cpp
+          @@ -10,8 +10,11 @@
+           #include <time.h>
+           
+           #include <algorithm>
+          +#include <cerrno>
+          +#include <cstddef>
+           #include <cstdlib>
+           #include <cstring>
+          +#include <utility>
+           #include <vector>
+           
+           #include "../platform/platform.hpp"
+          @@ -78,9 +81,13 @@
+           }
+           
+           // Same approach as VI-Patch's title_of_pid: scan app info for a "XXXX00000" title id.
+          -bool titleOfPid(pid_t pid, char out[16]) {
+          +bool titleOfPid(pid_t pid, char out[16], bool report) {
+             uint8_t info[0x100] = {};
+          -  if (sceKernelGetAppInfo(pid, info)) return false;
+          +  const int rc = sceKernelGetAppInfo(pid, info);
+          +  if (rc) {
+          +    if (report) logf("diag: eboot pid %d: sceKernelGetAppInfo failed (%#x)", int(pid), unsigned(rc));
+          +    return false;
+          +  }
+             for (size_t i = 0; i + 9 <= sizeof info; i++) {
+               size_t k = 0;
+               for (; k < 9; k++) {
+          @@ -90,25 +97,72 @@
+               if (k == 9) {
+                 std::memcpy(out, info + i, 9);
+                 out[9] = 0;
+          +      if (report) logf("diag: eboot pid %d: app title ID %s", int(pid), out);
+                 return true;
+               }
+             }
+          +  if (report) logf("diag: eboot pid %d: app info contains no title ID", int(pid));
+             return false;
+           }
+           
+          -pid_t findTitle(const std::string& titleId) {
+          +pid_t findTitle(const std::string& titleId, bool report) {
+             int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+             size_t sz = 0;
+          -  if (sysctl(mib, 4, nullptr, &sz, nullptr, 0)) return -1;
+          +  if (sysctl(mib, 4, nullptr, &sz, nullptr, 0)) {
+          +    if (report) logf("diag: process enumeration size query failed: errno=%d", errno);
+          +    return -1;
+          +  }
+          +  if (report) logf("diag: looking for title %s; process list size=%zu, SDK record size=%zu",
+          +                   titleId.c_str(), sz, sizeof(kinfo_proc));
+             std::vector<uint8_t> buf(sz);
+          -  if (sysctl(mib, 4, buf.data(), &sz, nullptr, 0)) return -1;
+          -  for (uint8_t* p = buf.data(); p < buf.data() + sz;) {
+          -    auto* ki = reinterpret_cast<kinfo_proc*>(p);
+          -    if (ki->ki_structsize <= 0) break;
+          -    p += ki->ki_structsize;
+          -    if (ki->ki_pid <= 0 || std::strncmp(ki->ki_comm, "eboot.bin", 9)) continue;
+          +  if (sysctl(mib, 4, buf.data(), &sz, nullptr, 0)) {
+          +    if (report) logf("diag: process enumeration data query failed: errno=%d", errno);
+          +    return -1;
+          +  }
+          +  if (sz > buf.size()) {
+          +    if (report) logf("diag: process enumeration returned an unexpected size: %zu > %zu", sz, buf.size());
+          +    return -1;
+          +  }
+          +  unsigned records = 0, candidates = 0;
+          +  // Store at most the 24 highest-PID process names for troubleshooting.
+          +  std::vector<std::pair<int, std::string>> recent;
+          +  for (size_t off = 0; off < sz;) {
+          +    const size_t remaining = sz - off;
+          +    if (remaining < sizeof(int)) {
+          +      if (report) logf("diag: truncated process record at offset %zu", off);
+          +      break;
+          +    }
+          +    auto* ki = reinterpret_cast<kinfo_proc*>(buf.data() + off);
+          +    const int len = ki->ki_structsize;
+          +    if (len <= 0 || size_t(len) > remaining ||
+          +        size_t(len) < offsetof(kinfo_proc, ki_comm) + sizeof(ki->ki_comm)) {
+          +      if (report) logf("diag: invalid process record at offset %zu; record size=%d, remaining=%zu",
+          +                       off, len, remaining);
+          +      break;
+          +    }
+          +    if (report && records == 0)
+          +      logf("diag: first live process record size=%d; comm offset=%zu", len, offsetof(kinfo_proc, ki_comm));
+          +    ++records;
+          +    off += size_t(len);
+          +    if (ki->ki_pid <= 0) continue;
+          +    if (report) {
+          +      recent.emplace_back(int(ki->ki_pid), std::string(ki->ki_comm, strnlen(ki->ki_comm, sizeof(ki->ki_comm))));
+          +      std::sort(recent.begin(), recent.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+          +      if (recent.size() > 24) recent.pop_back();
+          +    }
+          +    if (std::strncmp(ki->ki_comm, "eboot.bin", 9)) continue;
+          +    ++candidates;
+               char tid[16];
+          -    if (titleOfPid(ki->ki_pid, tid) && titleId == tid) return ki->ki_pid;
+          +    if (titleOfPid(ki->ki_pid, tid, report) && titleId == tid) {
+          +      if (report) logf("diag: matched expected title %s, pid %d", tid, int(ki->ki_pid));
+          +      return ki->ki_pid;
+          +    }
+          +  }
+          +  if (report) {
+          +    logf("diag: inspected %u process records, %u eboot.bin candidates; no matching title", records, candidates);
+          +    std::string names;
+          +    for (const auto& x : recent) names += " " + std::to_string(x.first) + ":" + x.second;
+          +    logf("diag: recent process names:%s", names.c_str());
+             }
+             return -1;
+           }
+          @@ -117,18 +171,25 @@
+            public:
+             explicit Ps5GameMemory(std::string titleId) : titleId_(std::move(titleId)) {}
+             bool attach() override {
+          -    pid_t found = findTitle(titleId_);
+          +    timespec ts{};
+          +    clock_gettime(CLOCK_MONOTONIC, &ts);
+          +    const bool report = ts.tv_sec >= nextReport_;
+          +    if (report) nextReport_ = ts.tv_sec + 15;
+          +    pid_t found = findTitle(titleId_, report);
+               // A game that has just started may not have its pointers in place yet, and would look like another version.
+               constexpr time_t kSettle = 8;
+          -    timespec ts{};
+          -    clock_gettime(CLOCK_MONOTONIC, &ts);
+               if (found != seenPid_) seenPid_ = found, seenAt_ = ts.tv_sec;
+          -    if (found > 0 && ts.tv_sec - seenAt_ < kSettle) found = -1;
+          +    if (found > 0 && ts.tv_sec - seenAt_ < kSettle) {
+          +      if (report) logf("diag: matched game is settling; wait %lld more seconds",
+          +                       (long long)(kSettle - (ts.tv_sec - seenAt_)));
+          +      found = -1;
+          +    }
+               if (found > 0 && found != basePid_) {
+                 std::lock_guard<std::mutex> lk(kernelLock());
+                 base_ = uint64_t(kernel_dynlib_mapbase_addr(found, 0));
+                 basePid_ = base_ ? found : -1;
+                 if (base_) logf("game: pid %d, eboot loaded at %#llx", int(found), (unsigned long long)base_);
+          +      else if (report) logf("diag: title matched (pid %d), but SDK image-base lookup returned zero", int(found));
+               }
+               pid_ = found > 0 && base_ && basePid_ == found ? found : -1;  // too early in its start: next time
+               return pid_ > 0;
+          @@ -167,6 +228,7 @@
+             uint64_t base_ = 0;
+             pid_t seenPid_ = -1;
+             time_t seenAt_ = 0;
+          +  time_t nextReport_ = 0;
+           };
+           
+           }  // namespace
+          RADIO_DIAGNOSTIC_PATCH
+          git apply --check "$RUNNER_TEMP/game-discovery.patch"
+          git apply "$RUNNER_TEMP/game-discovery.patch"
+
+      - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
+        run: scripts/fetch-mbedtls.sh
+
+      - name: Fetch pinned Mozilla CA bundle (embedded in the single-payload launcher; SHA-256 checked)
+        run: scripts/fetch-ca-bundle.sh
+
+      - name: Install PS5 build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18 nasm libpulse-dev cmake make wget curl bzip2 xz-utils
+
+      - name: Run host tests
+        run: |
+          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --parallel 2
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Build and install the pinned SDK (including libc++)
+        working-directory: sdk-src
+        run: |
+          test "$(git rev-parse HEAD)" = "$SDK_COMMIT"
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          mkdir -p "$PS5_PAYLOAD_SDK"
+          make DESTDIR="$PS5_PAYLOAD_SDK" install
+          MAKEFLAGS=-j2 ./libcxx.sh
+          test -x "$PS5_PAYLOAD_SDK/bin/prospero-clang"
+          test -x "$PS5_PAYLOAD_SDK/bin/prospero-cmake"
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
+
+      - name: Build PS5 payloads
+        env:
+          LLVM_CONFIG: /usr/bin/llvm-config-18
+        run: |
+          test "$(git rev-parse HEAD)" = "$RADIO_COMMIT"
+          scripts/build-ps5.sh
+          OUT="$PWD/dist/soloist-ps5" port/slx/build-ps5.sh
+          tools/sr-launch/build-ps5.sh
+          mkdir -p release
+          cp dist/radio305.elf dist/radio305-core.elf dist/soloist-ps5/slx.elf release/
+          cp "$RUNNER_TEMP/game-discovery.patch" release/
+
+      - name: Package license notices and exact source references
+        run: |
+          slx_commit=$(git -C port/slx rev-parse HEAD)
+          slx_tag=$(git -C port/slx describe --tags --exact-match HEAD)
+          mbedtls_version=$(sed -n 's/^VER=//p' scripts/fetch-mbedtls.sh)
+          mbedtls_sha=$(sed -n 's/^SHA=//p' scripts/fetch-mbedtls.sh)
+          ca_date=$(sed -n 's/^DATE=//p' scripts/fetch-ca-bundle.sh)
+          ca_sha=$(sed -n 's/^SHA256=//p' scripts/fetch-ca-bundle.sh)
+          test -n "$mbedtls_version" && test -n "$mbedtls_sha" && test -n "$ca_date" && test -n "$ca_sha" || exit 1
+          {
+            cat <<EOF
+          SOURCE
+          Radio 305 compatibility source commit: $(git rev-parse HEAD)
+          https://github.com/asierdeltoya/radio305-ps5/tree/$(git rev-parse HEAD)
+          clone with --recursive for the pinned submodule; build instructions are in docs/BUILDING.md.
+          Diagnostic-only source changes: apply the included game-discovery.patch to the exact commit above.
+          Build workflow: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/build-14-42-diagnostic.yml
+
+          slx-ps5: $slx_tag ($slx_commit)
+          https://github.com/ZackBeal/slx-ps5/tree/$slx_commit
+
+          PS5 payload SDK source (14.42 support): https://github.com/ps5-payload-dev/sdk/tree/$SDK_COMMIT
+          SDK built from source using clang/LLVM 18 and SDK libcxx.sh.
+
+          Mbed TLS $mbedtls_version: https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$mbedtls_version/mbedtls-$mbedtls_version.tar.bz2
+          SHA-256: $mbedtls_sha
+
+          Mozilla CA data from curl: https://curl.se/ca/cacert-$ca_date.pem
+          SHA-256: $ca_sha
+          EOF
+            for notice in LICENSE THIRD_PARTY.md src/third_party/PROVENANCE.md \
+                          port/slx/LICENSE port/slx/THIRD_PARTY.md third_party/mbedtls/LICENSE; do
+              printf '\n--- %s ---\n\n' "$notice"
+              cat "$notice" || exit 1
+            done
+          } > release/NOTICES.txt
+          cd release
+          sha256sum *.elf NOTICES.txt game-discovery.patch > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: radio305-ps5-14.42-diagnostic
+          path: radio305/release/
+          if-no-files-found: error
+
