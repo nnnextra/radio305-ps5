@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Radio 305 PPSA01547 metadata-only diagnostic, experimental.
 // Default: no game-memory access. DIAG_LIVE_CHECKS: bounded SDK debugger reads only.
-// Neither mode installs hooks, writes game memory, starts a watchdog or contacts the network.
+// DIAG_RADIO_STATE: the same live checks, then a bounded read-only snapshot of the radio state.
+// Nor does any mode install hooks, write game memory, start a watchdog or contact the network.
 // The PS5 SDK's normal loader runtime still initializes its own privileges.
 #include <errno.h>
 #include <inttypes.h>
@@ -14,8 +15,12 @@
 
 #define TITLE "PPSA01547"
 #define TABLE "/data/radio305/gta6-sigs.txt"
-#ifdef DIAG_LIVE_CHECKS
+#if defined(DIAG_LIVE_CHECKS)
 #define LOG "/data/radio305/live-fingerprint.log"
+#define DIAG_LIVE 1
+#elif defined(DIAG_RADIO_STATE)
+#define LOG "/data/radio305/radio-state.log"
+#define DIAG_LIVE 1
 #else
 #define LOG "/data/radio305/readonly-diagnostic.log"
 #endif
@@ -29,12 +34,16 @@
 
 typedef struct { uint64_t at, target; } Check;
 typedef struct { const char *name; unsigned prot; uint64_t offset; bool found; } Key;
+#define MAX_VALS 128u
+typedef struct { char name[48]; uint64_t value; } Val;
 typedef struct {
     Check checks[CHECKS];
     size_t count;
     Key keys[8];
     uint64_t end;
     bool end_found;
+    Val vals[MAX_VALS];
+    size_t nvals;
 } Table;
 
 static void table_init(Table *t) {
@@ -99,6 +108,12 @@ static bool parse_table(FILE *f, Table *t) {
                 t->keys[i].offset = value;
                 t->keys[i].found = true;
             }
+            if (t->nvals >= MAX_VALS || strlen(line) >= sizeof t->vals[0].name) return false;
+            for (size_t i = 0; i < t->nvals; ++i)
+                if (!strcmp(t->vals[i].name, line)) return false;
+            strcpy(t->vals[t->nvals].name, line);
+            t->vals[t->nvals].value = value;
+            t->nvals++;
         }
     }
     if (ferror(f) || t->count != CHECKS || !t->end_found) return false;
@@ -110,6 +125,17 @@ static bool parse_table(FILE *f, Table *t) {
             (t->keys[i].prot != X && t->end - t->keys[i].offset < 8)) return false;
     return true;
 }
+
+#if defined(DIAG_HOST_TEST) || defined(DIAG_RADIO_STATE)
+static bool val_get(const Table *t, const char *name, uint64_t *out) {
+    for (size_t i = 0; i < t->nvals; ++i)
+        if (!strcmp(t->vals[i].name, name)) {
+            *out = t->vals[i].value;
+            return true;
+        }
+    return false;
+}
+#endif
 
 typedef struct {
     uint64_t lo, hi, fileoff;
@@ -146,6 +172,20 @@ static bool mapped(const Map *maps, size_t n, uint64_t base, uint64_t rel,
             (maps[i].prot & needed) == needed) return true;
     return false;
 }
+
+// Absolute-address variant for pointers read from the game: the whole range must
+// sit inside one readable map and one 4 KiB page, so every debugger read stays small.
+#if defined(DIAG_HOST_TEST) || defined(DIAG_RADIO_STATE)
+static bool mapped_abs(const Map *maps,size_t n,uint64_t addr,uint64_t bytes,unsigned needed) {
+    if (!bytes || bytes > 4096 || addr >= USER_LIMIT || bytes > USER_LIMIT - addr) return false;
+    if ((addr >> 12) != ((addr + bytes - 1) >> 12)) return false;
+    uint64_t stop = addr + bytes;
+    for (size_t i = 0; i < n; i++)
+        if (valid_map(&maps[i]) && addr >= maps[i].lo && stop <= maps[i].hi &&
+            (maps[i].prot & needed) == needed) return true;
+    return false;
+}
+#endif
 
 // Layout from the user's newer PPSA01547 ELF program headers, rounded where
 // the loader maps whole 16 KiB pages. Only metadata, not game code or data.
@@ -209,7 +249,7 @@ static LayoutResult find_layout(Map *maps,size_t n,uint64_t image_end) {
     return r;
 }
 
-#if defined(DIAG_HOST_TEST) || defined(DIAG_LIVE_CHECKS)
+#if defined(DIAG_HOST_TEST) || defined(DIAG_LIVE)
 #define MAX_READ 64u
 #define MAX_BATCHES CHECKS
 // Bound the live variant to the exact fingerprint-pair metadata previously
@@ -282,6 +322,10 @@ int main(int argc, char **argv) {
     f=sample(false,false,CHECKS-1); assert(!parse_table(f,&t)); fclose(f);
     f=sample(false,false,CHECKS+1); assert(!parse_table(f,&t)); fclose(f);
     f=sample(false,false,CHECKS); assert(parse_table(f,&t)); fclose(f);
+    uint64_t v=0;
+    assert(val_get(&t,"radio_mgr",&v) && v==0x2400);
+    assert(val_get(&t,"wave_player.sound_id",&v) && v==0x34);
+    assert(!val_get(&t,"no.such.key",&v));
     Map m[]={{0x400000,0x402000,0,X,true},{0x402000,0x403000,0x2000,R|W,true}};
     uint64_t base;
     assert(find_base(m,2,t.end,&base) && base==0x400000);
@@ -291,6 +335,12 @@ int main(int argc, char **argv) {
     assert(!mapped(m,2,base,0x1fff,8,R));
     assert(!mapped(m,2,base,UINT64_MAX,8,R));
     assert(!mapped(m,2,base,0x2fff,8,R));
+    assert(mapped_abs(m,2,0x402000,8,R));
+    assert(mapped_abs(m,2,0x402ff8,8,R|W));
+    assert(!mapped_abs(m,2,0x402ff8,16,R|W));
+    assert(!mapped_abs(m,2,0x401ff8,16,R));
+    assert(!mapped_abs(m,2,0x400000,8,R));
+    assert(!mapped_abs(m,2,0x402000,0,R));
     m[1].prot |= X; m[1].fileoff=0;
     assert(!find_base(m,2,t.end,&base));
     m[0].eboot=false; m[1].eboot=false;
@@ -356,7 +406,7 @@ int main(int argc, char **argv) {
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
-#ifdef DIAG_LIVE_CHECKS
+#ifdef DIAG_LIVE
 #include <ps5/mdbg.h>
 #endif
 
@@ -488,7 +538,7 @@ static Map *get_maps(int pid,size_t *count) {
     return maps;
 }
 
-#ifdef DIAG_LIVE_CHECKS
+#ifdef DIAG_LIVE
 // Deliberately use only the existing SDK debugger copyout wrapper. It
 // temporarily changes this diagnostic process's own credentials internally;
 // there is no game write, direct kernel-memory helper, fallback, or retry.
@@ -544,11 +594,203 @@ static int check_live(int pid,uint64_t base,const Table *t,const Map *maps,size_
     if(!log_line("SUMMARY live fingerprint: %zu/%u matched; no game writes or hook installed",passed,CHECKS))return 7;
     return passed==CHECKS?0:9;
 }
+
+#ifdef DIAG_RADIO_STATE
+#define STATE_MAX_CHUNK 256u
+#define STATE_MAX_READS 1600u
+#define STATE_MAX_STATIONS 512u
+#define STATE_HASH UINT32_C(0xfd094486)
+
+typedef struct {
+    int pid;
+    const Map *maps;
+    size_t nmaps;
+    unsigned reads;
+} StateCtx;
+
+static bool state_identity(int pid) {
+    unsigned char info[256] = {0};
+    return !sceKernelGetAppInfo(pid, info) && is_title(info, sizeof info);
+}
+
+static bool state_read_raw(StateCtx *c, uint64_t addr, void *out, size_t len, const char *what) {
+    if (!len || len > STATE_MAX_CHUNK || c->reads >= STATE_MAX_READS) {
+        log_line("STOP state %s: read budget or chunk size exceeded", what);
+        return false;
+    }
+    if (!mapped_abs(c->maps, c->nmaps, addr, len, R)) {
+        log_line("STOP state %s: %#" PRIx64 " + %zu not readable in one mapped page", what, addr, len);
+        return false;
+    }
+    if (!state_identity(c->pid)) {
+        log_line("STOP state %s: game identity changed/unavailable", what);
+        return false;
+    }
+    memset(out, 0xa5, len);
+    ++c->reads;
+    int rc = mdbg_copyout((pid_t)c->pid, (intptr_t)addr, out, len);
+    if (rc != 0) {
+        log_line("STOP state %s: debugger read failed at %#" PRIx64 " (%zu bytes) rc=%d; no retry/fallback",
+                 what, addr, len, rc);
+        return false;
+    }
+    return true;
+}
+
+// Splits a pointer range into page-bounded chunks (each <= STATE_MAX_CHUNK) and
+// validates every chunk against the VM map before any debugger call.
+static bool state_read(StateCtx *c, uint64_t addr, void *out, size_t len, const char *what) {
+    unsigned char *d = (unsigned char *)out;
+    for (size_t off = 0; off < len;) {
+        size_t chunk = len - off;
+        if (chunk > STATE_MAX_CHUNK) chunk = STATE_MAX_CHUNK;
+        size_t page = 4096u - (size_t)((addr + off) & 4095u);
+        if (chunk > page) chunk = page;
+        if (!state_read_raw(c, addr + off, d + off, chunk, what)) return false;
+        off += chunk;
+    }
+    return true;
+}
+
+static bool state_ptr_ok(uint64_t p) { return p && p < USER_LIMIT && !(p & 7); }
+
+static bool state_key(const Table *t, const char *name, uint64_t *out) {
+    return val_get(t, name, out) && *out < t->end;
+}
+
+static int check_state(int pid, uint64_t base, const Table *t, const Map *maps, size_t n) {
+    StateCtx c = {pid, maps, n, 0};
+    uint64_t oMgr = 0, oCount = 0, oList = 0, oWheel = 0, oCb = 0, oAsset = 0, oTuned = 0, oCbv = 0;
+    uint64_t oTc = 0, oTb = 0, oTp = 0, oTs = 0;
+#define STATE_KEY(var, name)                                                                        \
+    do {                                                                                            \
+        if (!state_key(t, name, &(var))) {                                                          \
+            log_line("STOP state: signature value '%s' missing or out of range in table", name);   \
+            return 10;                                                                              \
+        }                                                                                           \
+    } while (0)
+    STATE_KEY(oMgr, "radio_mgr");
+    STATE_KEY(oCount, "radio_mgr.count");
+    STATE_KEY(oList, "radio_mgr.list");
+    STATE_KEY(oWheel, "radio_mgr.wheel");
+    STATE_KEY(oCb, "radio_mgr.callbacks");
+    STATE_KEY(oAsset, "station.asset");
+    STATE_KEY(oTuned, "radio_mgr.tuned");
+    STATE_KEY(oCbv, "callback_vtable");
+    STATE_KEY(oTc, "text_store.count");
+    STATE_KEY(oTb, "text_store.bitmap");
+    STATE_KEY(oTp, "text_store.pool");
+    STATE_KEY(oTs, "text_store.stride");
+#undef STATE_KEY
+    if (!log_line("STATE stage: bounded read-only radio-state snapshot; no writes, hooks or retries")) return 7;
+
+    uint64_t mgr = 0;
+    if (!state_read(&c, base + oMgr, &mgr, 8, "radio_mgr")) return 8;
+    if (!log_line("STATE radio_mgr pointer=%#" PRIx64 " (table offset=%#" PRIx64 ")", mgr, oMgr)) return 7;
+    if (!state_ptr_ok(mgr)) {
+        log_line("STOP state: radio_mgr pointer implausible (%#" PRIx64 ")", mgr);
+        return 10;
+    }
+
+    uint32_t count = 0, wheel = 0, cbcount = 0;
+    if (!state_read(&c, mgr + oCount, &count, 4, "radio_mgr.count") ||
+        !state_read(&c, mgr + oWheel, &wheel, 4, "radio_mgr.wheel") ||
+        !state_read(&c, mgr + oCb + 0x14, &cbcount, 4, "radio_mgr.callbacks.count")) return 8;
+    if (!log_line("STATE manager: station count=%u, wheel count=%u, callback count=%u", count, wheel, cbcount)) return 7;
+
+    if (cbcount > 0 && cbcount <= 16) {
+        uint64_t arr = 0;
+        if (!state_read(&c, mgr + oCb + 0x18, &arr, 8, "radio_mgr.callbacks.entries")) return 8;
+        if (!log_line("STATE callbacks: entries=%#" PRIx64, arr)) return 7;
+        if (state_ptr_ok(arr)) {
+            const unsigned k = cbcount < 4 ? cbcount : 4;
+            for (unsigned i = 0; i < k; ++i) {
+                uint64_t ent = 0, vt = 0;
+                if (!state_read(&c, arr + (uint64_t)i * 8, &ent, 8, "callback entry")) return 8;
+                if (!state_ptr_ok(ent)) {
+                    if (!log_line("STATE callback[%u]: entry=%#" PRIx64 " implausible", i, ent)) return 7;
+                    continue;
+                }
+                if (!state_read(&c, ent, &vt, 8, "callback vtable")) return 8;
+                if (!log_line("STATE callback[%u]: entry=%#" PRIx64 " vtable=%#" PRIx64 " %s", i, ent, vt,
+                              vt == base + oCbv ? "matches callback_vtable" : "does not match callback_vtable")) return 7;
+            }
+        }
+    }
+
+    uint64_t tuned = 0;
+    if (!state_read(&c, mgr + oTuned, &tuned, 8, "radio_mgr.tuned")) return 8;
+    if (!log_line("STATE tuned station pointer=%#" PRIx64, tuned)) return 7;
+
+    if (!count || count > STATE_MAX_STATIONS) {
+        log_line("STOP state: station count implausible (%u)", count);
+        return 10;
+    }
+    uint64_t stations[STATE_MAX_STATIONS];
+    if (!state_read(&c, mgr + oList, stations, (size_t)count * 8, "station list")) return 8;
+
+    int target = -1;
+    uint64_t target_station = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t st = stations[i];
+        if (!st) continue;
+        if (!state_ptr_ok(st)) {
+            if (!log_line("STOP state: station[%u] pointer implausible (%#" PRIx64 ")", i, st)) return 7;
+            return 10;
+        }
+        uint64_t asset = 0;
+        if (!state_read(&c, st + oAsset, &asset, 8, "station.asset")) return 8;
+        if (!state_ptr_ok(asset)) {
+            if (!log_line("STOP state: station[%u] asset pointer implausible (%#" PRIx64 ")", i, asset)) return 7;
+            return 10;
+        }
+        unsigned char ab[0x30];
+        if (!state_read(&c, asset, ab, sizeof ab, "station asset")) return 8;
+        uint32_t hash = 0, order = 0, effect = 0;
+        memcpy(&hash, ab + 8, 4);
+        memcpy(&order, ab + 0xC, 4);
+        memcpy(&effect, ab + 0x2C, 4);
+        const unsigned flags = ab[1];
+        if (i < 5 && !log_line("STATE station[%u]: ptr=%#" PRIx64 " asset=%#" PRIx64 " hash=%08x", i, st, asset, hash)) return 7;
+        if (hash == STATE_HASH) {
+            uint16_t sound = 0;
+            if (!state_read(&c, st + 8, &sound, 2, "station sound id")) return 8;
+            target = (int)i;
+            target_station = st;
+            if (!log_line("STATE TARGET station[%u]: ptr=%#" PRIx64 " asset=%#" PRIx64 " hash=%08x sound_id=%u flags=%#x order=%u effect=%#x",
+                          i, st, asset, hash, (unsigned)sound, flags, order, effect)) return 7;
+            break;
+        }
+    }
+
+    uint32_t tcount = 0, tstride = 0;
+    uint64_t tbitmap = 0, tpool = 0;
+    if (!state_read(&c, base + oTc, &tcount, 4, "text_store.count") ||
+        !state_read(&c, base + oTb, &tbitmap, 8, "text_store.bitmap") ||
+        !state_read(&c, base + oTp, &tpool, 8, "text_store.pool") ||
+        !state_read(&c, base + oTs, &tstride, 4, "text_store.stride")) return 8;
+    if (!log_line("STATE text store: count=%u bitmap=%#" PRIx64 " pool=%#" PRIx64 " stride=%u plausible=%s",
+                  tcount, tbitmap, tpool, tstride,
+                  (tcount > 0 && tcount <= 0x3fffffu && tstride > 0 && tstride < 0x1000u) ? "yes" : "no")) return 7;
+
+    if (target >= 0) {
+        if (!log_line("SUMMARY radio state: %u debugger read(s); target found at station[%d]; tuned %s target; no game writes or hooks",
+                      c.reads, target, tuned == target_station ? "matches" : "does not match")) return 7;
+        return 0;
+    }
+    if (!log_line("SUMMARY radio state: %u debugger read(s); target hash %08x NOT found in %u stations; no game writes or hooks",
+                  c.reads, (unsigned)STATE_HASH, count)) return 7;
+    return 11;
+}
+#endif
 #endif
 
 static int run(void) {
-#ifdef DIAG_LIVE_CHECKS
+#if defined(DIAG_LIVE_CHECKS)
     if (!log_line("BEGIN live-fingerprint diagnostic v1; time=%lld; own PID=%d; SDK debugger reads only, no game writes",
+                  (long long)time(NULL),(int)getpid())) return 1;
+#elif defined(DIAG_RADIO_STATE)
+    if (!log_line("BEGIN radio-state snapshot diagnostic v1; time=%lld; own PID=%d; SDK debugger reads only, no game writes",
                   (long long)time(NULL),(int)getpid())) return 1;
 #else
     if (!log_line("BEGIN metadata-only diagnostic v2; time=%lld; own PID=%d; no game-memory access",
@@ -648,11 +890,14 @@ static int run(void) {
         free(maps);return 5;
     }
     bool coverage=slots==t.count && targets==t.count && keys==8 && tail;
-#ifdef DIAG_LIVE_CHECKS
+#ifdef DIAG_LIVE
     if(!coverage) {
         free(maps);log_line("STOP incomplete map coverage, no live reads");return 6;
     }
     int rc=check_live(pid,base,&t,maps,n);
+#ifdef DIAG_RADIO_STATE
+    if (rc == 0) rc = check_state(pid,base,&t,maps,n);
+#endif
     free(maps);
     return rc;
 #else
