@@ -652,7 +652,8 @@ static bool state_read(StateCtx *c, uint64_t addr, void *out, size_t len, const 
     return true;
 }
 
-static bool state_ptr_ok(uint64_t p) { return p && p < USER_LIMIT && !(p & 7); }
+// 4-byte alignment is enough: live PPSA01547 asset pointers end in 0xc (e.g. 0x100e14ca5c).
+static bool state_ptr_ok(uint64_t p) { return p && p < USER_LIMIT && !(p & 3); }
 
 static bool state_key(const Table *t, const char *name, uint64_t *out) {
     return val_get(t, name, out) && *out < t->end;
