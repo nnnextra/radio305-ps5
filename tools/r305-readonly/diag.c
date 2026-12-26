@@ -750,20 +750,21 @@ static int check_state(int pid, uint64_t base, const Table *t, const Map *maps, 
         }
         unsigned char ab[0x30];
         if (!state_read(&c, asset, ab, sizeof ab, "station asset")) return 8;
+        uint16_t sound = 0;
+        if (!state_read(&c, st + 8, &sound, 2, "station sound id")) return 8;
         uint32_t hash = 0, order = 0, effect = 0;
         memcpy(&hash, ab + 8, 4);
         memcpy(&order, ab + 0xC, 4);
         memcpy(&effect, ab + 0x2C, 4);
         const unsigned flags = ab[1];
-        if (i < 5 && !log_line("STATE station[%u]: ptr=%#" PRIx64 " asset=%#" PRIx64 " hash=%08x", i, st, asset, hash)) return 7;
-        if (hash == STATE_HASH) {
-            uint16_t sound = 0;
-            if (!state_read(&c, st + 8, &sound, 2, "station sound id")) return 8;
+        if (!log_line("STATE station[%u] %s: hash=%08x sound=%u flags=%#x order=%u effect=%#x%s",
+                      i, i < wheel ? "WHEEL" : "     ", hash, (unsigned)sound, flags, order, effect,
+                      hash == STATE_HASH ? " TARGET" : "")) return 7;
+        if (hash == STATE_HASH && target < 0) {
             target = (int)i;
             target_station = st;
             if (!log_line("STATE TARGET station[%u]: ptr=%#" PRIx64 " asset=%#" PRIx64 " hash=%08x sound_id=%u flags=%#x order=%u effect=%#x",
                           i, st, asset, hash, (unsigned)sound, flags, order, effect)) return 7;
-            break;
         }
     }
 
