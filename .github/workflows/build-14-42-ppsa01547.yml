@@ -19,6 +19,23 @@ jobs:
         shell: bash
         working-directory: radio305
     steps:
+      - name: Check out compatibility tests
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: compatibility
+          persist-credentials: false
+          sparse-checkout: |
+            tests
+            .github/workflows
+            tools/r305-readonly
+
+      - name: Test debugger failures and read-only diagnostic fixtures
+        working-directory: compatibility
+        run: |
+          python3 tests/ppsa01547_fallback_test.py
+          cc -std=c11 -Wall -Wextra -Werror -O2 -DDIAG_HOST_TEST tools/r305-readonly/diag.c -o "$RUNNER_TEMP/diag-host-test"
+          "$RUNNER_TEMP/diag-host-test"
+
       # Use follow-game-and-flush at a fixed commit.
       - name: Check out Radio 305 compatibility source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -57,6 +74,24 @@ jobs:
            #include <vector>
            
            #include "../platform/platform.hpp"
+          @@ -65,14 +68,14 @@
+          -// mdbg first (a system call, nothing shared), then the SDK's pipe fallback; serialized.
+          +// Fail closed on debugger errors. Never retry through the physical memory path.
+           bool copyOut(pid_t pid, uint64_t a, void* d, size_t k) {
+             std::lock_guard<std::mutex> lk(kernelLock());
+             statsTick();
+             if (mdbg_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.mdbg, true;
+          -  if (kernel_proc_copyout(pid, static_cast<intptr_t>(a), d, k) == 0) return ++g_stats.fallback, true;
+          +  if (!g_stats.failed) logf("PPSA01547: debugger read failed, no kernel fallback");
+             return ++g_stats.failed, false;
+           }
+           bool copyIn(pid_t pid, uint64_t a, const void* s, size_t k) {
+             std::lock_guard<std::mutex> lk(kernelLock());
+             if (mdbg_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.mdbg, true;
+          -  if (kernel_proc_copyin(pid, s, static_cast<intptr_t>(a), k) == 0) return ++g_stats.fallback, true;
+          +  if (!g_stats.failed) logf("PPSA01547: debugger write failed, no kernel fallback");
+             return ++g_stats.failed, false;
+           }
           @@ -78,9 +81,13 @@
            }
            
@@ -243,7 +278,7 @@ jobs:
           +           t.origin.c_str(), v.matched, v.total);
           +      continue;
           +    }
-          +    if (v.kind == K::Match && (!requireCustomSigs_ || (v.total > 0 && v.matched == v.total))) {
+          +    if (v.kind == K::Match && (!requireCustomSigs_ || (v.total == 24 && v.matched == v.total))) {
                  if (!others.empty()) logf("native: signatures:%s", others.c_str());
                  logf("native: signatures: %s (%d of %d live checks match)", t.origin.c_str(), v.matched, v.total);
                  sigs_ = t.values;
@@ -289,12 +324,12 @@ jobs:
                native->setVolume(cfg.volume);
           --- a/tests/native_sink_test.cpp
           +++ b/tests/native_sink_test.cpp
-          @@ -772,6 +772,26 @@
+          @@ -772,6 +772,32 @@
                CHECK(s24.installed());
                CHECK(s24.sigsOrigin() == "unchecked");
              }
           +  {  // strict cross-edition policy: refuse built-in, unchecked and partial tables without writes
-          +    for (int scenario = 0; scenario < 4; ++scenario) {
+          +    for (int scenario = 0; scenario < 5; ++scenario) {
           +      FakeKernel k;
           +      FakeGame g(k);
           +      setupGame(g, k);
@@ -302,7 +337,13 @@ jobs:
           +      std::vector<NativeSink::SigTable> t;
           +      t.push_back({"old built-in", sigs(good, false), true});
           +      if (scenario == 1) t.push_back({"unchecked", sigs("", false)});
-          +      if (scenario >= 2) t.insert(t.begin(), {"current custom", sigs(good, false)});
+          +      std::string checks = good;
+          +      for (int i = 0; i < 20; ++i) {
+          +        const int offset = 0x120 + 8 * i;
+          +        g.put<uint64_t>(B + offset, B + 0x8000);
+          +        checks += "check." + std::to_string(offset) + "=0x8000\n";
+          +      }
+          +      if (scenario >= 2) t.insert(t.begin(), {"current custom", sigs(scenario == 4 ? good : checks, false)});
           +      NativeSink s(g, k, std::move(t), true, true);
           +      fakeTime(s);
           +      PcmPipeline p(48000, {48000, 2});
@@ -319,6 +360,10 @@ jobs:
           RADIO_DIAGNOSTIC_PATCH
           git apply --check "$RUNNER_TEMP/ppsa01547-compatibility.patch"
           git apply "$RUNNER_TEMP/ppsa01547-compatibility.patch"
+          if grep -E '^[[:space:]]*[^/[:space:]].*kernel_proc_copy(in|out)' src/game/ps5_game_memory.cpp; then
+            echo "Unexpected kernel memory fallback" >&2
+            exit 1
+          fi
 
       - name: Fetch pinned mbedTLS 3.6.8 (HTTPS for album art; SHA-256 checked)
         run: scripts/fetch-mbedtls.sh
