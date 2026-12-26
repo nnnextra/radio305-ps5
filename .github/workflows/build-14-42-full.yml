@@ -520,10 +520,10 @@ jobs:
            
            }  // namespace
           diff --git a/src/game/station_icon.cpp b/src/game/station_icon.cpp
-          index ecb17d0..150b93d 100644
+          index ecb17d0..9e1ef4d 100644
           --- a/src/game/station_icon.cpp
           +++ b/src/game/station_icon.cpp
-          @@ -98,8 +98,15 @@ bool StationIcon::resident(Res& r) {
+          @@ -98,8 +98,16 @@ bool StationIcon::resident(Res& r) {
              r.slot = slots + (uint64_t(idx) << 4);
              if (!m_.read(r.slot, &sl, sizeof sl) || !sl.tex || !sl.use0 || !sl.use2) return wait("the icon isn't streamed in"), false;
              if (!m_.read(sl.tex, &t, sizeof t)) return false;
@@ -531,9 +531,10 @@ jobs:
           +  if (t.vt != a_.texVtable || t.tileSize != kTile || t.tiles != kTiles || t.bytes != kBytes || !t.px) {
           +    if (!layoutLogged_) {
           +      layoutLogged_ = true;
-          +      logf("icon: texture layout vt=%#llx (want %#llx) tileSize=%#x (want %#zx) tiles=%u (want %zu) bytes=%#x (want %#zx) px=%#llx",
+          +      logf("icon: texture layout vt=%#llx (want %#llx) tileSize=%#x (want %#zx) tiles=%u (want %zu) bytes=%#x (want %#zx) px=%#llx pad=%#x pad2=%#llx",
           +           (unsigned long long)t.vt, (unsigned long long)a_.texVtable, unsigned(t.tileSize), size_t(kTile),
-          +           unsigned(t.tiles), size_t(kTiles), unsigned(t.bytes), size_t(kBytes), (unsigned long long)t.px);
+          +           unsigned(t.tiles), size_t(kTiles), unsigned(t.bytes), size_t(kBytes), (unsigned long long)t.px,
+          +           unsigned(t.pad), (unsigned long long)t.pad2);
           +    }
                return wait("the icon isn't a 256x256 streamed icon (left alone)"), false;
           +  }
@@ -651,7 +652,7 @@ jobs:
            }
            
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 0389891..e8c7e16 100644
+          index 0389891..ceaf623 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -71,8 +71,25 @@ bool NativeSink::chooseSigs() {
@@ -830,10 +831,13 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -644,6 +763,11 @@ void NativeSink::step(double now) {
+          @@ -644,6 +763,14 @@ void NativeSink::step(double now) {
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+          +    // Acknowledge the pipeline flush now: pushInput rejects new audio until the consumer pulls,
+          +    // and the prefill hold below does not pull yet.
+          +    (void)pipe_->pullAvailable(scratch_.data(), scratch_.size() / 2);
           +    // The new track's first packets arrive with a small gap, like after a pause: prefill before feeding.
           +    if (onGamePaused_) {
           +      prefillHold_ = true;
@@ -842,7 +846,7 @@ jobs:
              }
              uint32_t queued = w_ - rpos;
              if (queued > kRingFrames) {
-          @@ -669,6 +793,17 @@ void NativeSink::step(double now) {
+          @@ -669,6 +796,17 @@ void NativeSink::step(double now) {
                if (frames) pipe_->pullAvailable(scratch_.data(), frames);
                return;
              }
