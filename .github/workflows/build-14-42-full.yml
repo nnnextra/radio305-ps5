@@ -431,6 +431,18 @@ jobs:
                native = ns.get();
                sink = std::move(ns);
                native->setVolume(cfg.volume);
+          diff --git a/src/platform/platform.cpp b/src/platform/platform.cpp
+          index 437d1ea..0b61bab 100644
+          --- a/src/platform/platform.cpp
+          +++ b/src/platform/platform.cpp
+          @@ -60,6 +60,7 @@ void logf(const char* fmt, ...) {
+               const int n = std::fprintf(file, "[%ld.%03ld] %s\n", long(ts.tv_sec), ts.tv_nsec / 1000000, msg);
+               if (n > 0) size += n;
+               std::fflush(file);
+          +    fsync(fileno(file));  // keep the log on disk before a possible crash/kernel panic
+             }
+           }
+           
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
           index 0389891..f777cea 100644
           --- a/src/sink/native_sink.cpp
