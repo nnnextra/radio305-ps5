@@ -1,0 +1,494 @@
+#include "ol_loader/phone_bridge.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <vector>
+#include <cstddef>
+#include <cstring>
+#include <random>
+
+#include <nlohmann/json.hpp>
+
+#include "ol_loader/log.hpp"
+
+namespace ol::loader {
+
+namespace {
+
+using json = nlohmann::json;
+
+uint32_t random32() {
+    static std::mutex mu;
+    static std::mt19937 generator{std::random_device{}()};
+    std::lock_guard<std::mutex> lock(mu);
+    return generator();
+}
+
+int tcpConnect(uint32_t address, uint16_t port, int timeoutMs) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_in target{};
+    target.sin_family = AF_INET;
+    target.sin_port = htons(port);
+    target.sin_addr.s_addr = address;
+    timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    const int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (connect(fd, reinterpret_cast<sockaddr *>(&target), sizeof target)) {
+        int error = errno;
+        if (error == EINPROGRESS) {
+            pollfd pf{fd, POLLOUT, 0};
+            const int ready = poll(&pf, 1, timeoutMs);
+            socklen_t len = sizeof error;
+            if (ready <= 0) {
+                error = ETIMEDOUT;
+            } else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len)) {
+                error = errno;
+            }
+        }
+        if (error) {
+            close(fd);
+            errno = error;
+            return -1;
+        }
+    }
+    fcntl(fd, F_SETFL, flags);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    return fd;
+}
+
+bool sendAll(int fd, const void *data, size_t size) {
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    while (size) {
+        const ssize_t sent = send(fd, bytes, size, MSG_NOSIGNAL);
+        if (sent <= 0) {
+            return false;
+        }
+        bytes += sent;
+        size -= static_cast<size_t>(sent);
+    }
+    return true;
+}
+
+bool wsSend(int fd, uint8_t op, const std::string &payload) {
+    std::vector<uint8_t> frame;
+    frame.push_back(static_cast<uint8_t>(0x80 | op));
+    const size_t size = payload.size();
+    if (size < 126) {
+        frame.push_back(static_cast<uint8_t>(0x80 | size));
+    } else if (size < 65536) {
+        frame.push_back(0x80 | 126);
+        frame.push_back(static_cast<uint8_t>(size >> 8));
+        frame.push_back(static_cast<uint8_t>(size));
+    } else {
+        frame.push_back(0x80 | 127);
+        for (int i = 7; i >= 0; --i) {
+            frame.push_back(static_cast<uint8_t>(uint64_t(size) >> (8 * i)));
+        }
+    }
+    const uint32_t maskValue = random32();
+    const uint8_t mask[4] = {static_cast<uint8_t>(maskValue), static_cast<uint8_t>(maskValue >> 8),
+                             static_cast<uint8_t>(maskValue >> 16), static_cast<uint8_t>(maskValue >> 24)};
+    frame.insert(frame.end(), mask, mask + 4);
+    for (size_t i = 0; i < size; ++i) {
+        frame.push_back(static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
+    }
+    return sendAll(fd, frame.data(), frame.size());
+}
+
+bool readFull(int fd, uint8_t *out, size_t size, const std::atomic<bool> &running) {
+    while (size) {
+        if (!running.load()) {
+            return false;
+        }
+        pollfd pf{fd, POLLIN, 0};
+        const int ready = poll(&pf, 1, 200);
+        if (!running.load()) {
+            return false;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        if (ready < 0) {
+            return false;
+        }
+        const ssize_t got = recv(fd, out, size, 0);
+        if (got <= 0) {
+            return false;
+        }
+        out += got;
+        size -= static_cast<size_t>(got);
+    }
+    return true;
+}
+
+void copyField(char *out, size_t capacity, const std::string &text) {
+    if (capacity == 0) {
+        return;
+    }
+    const size_t size = text.size() < capacity - 1 ? text.size() : capacity - 1;
+    if (size) {
+        std::memcpy(out, text.data(), size);
+    }
+    out[size] = '\0';
+}
+
+std::string nameOf(const json &entity) {
+    if (!entity.is_object()) {
+        return {};
+    }
+    auto decorations = entity.find("decorations");
+    if (decorations != entity.end() && decorations->is_object()) {
+        auto identity = decorations->find("identity");
+        if (identity != decorations->end() && identity->is_object() && identity->contains("name") &&
+            (*identity)["name"].is_string()) {
+            return (*identity)["name"].get<std::string>();
+        }
+    }
+    if (entity.contains("name") && entity["name"].is_string()) {
+        return entity["name"].get<std::string>();
+    }
+    return {};
+}
+
+} // namespace
+
+PhoneBridge::PhoneBridge(Process process, uint64_t phoneAddress) : process_(process), phone_(phoneAddress) {
+    thread_ = std::thread(&PhoneBridge::run, this);
+}
+
+PhoneBridge::~PhoneBridge() {
+    running_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(sendMx_);
+        if (fd_ >= 0) {
+            shutdown(fd_, SHUT_RDWR);
+        }
+    }
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void PhoneBridge::resetState() {
+    state_ = {};
+    state_.status = 0;
+    state_.active = 0;
+    state_.loggedIn = 0;
+    state_.connected = 0;
+    copyField(state_.message, sizeof state_.message, "Connecting to Soloist...");
+    publish();
+}
+
+void PhoneBridge::publish() {
+    if (!phone_) {
+        return;
+    }
+    auto writeField = [&](size_t offset, const void *data, size_t size) {
+        const Bytes bytes{static_cast<const uint8_t *>(data), size};
+        process_.write(phone_ + offsetof(PhoneBox, state) + offset, bytes);
+    };
+    uint32_t odd = state_.seq + 1;
+    if ((odd & 1U) == 0) {
+        odd++;
+    }
+    state_.seq = odd;
+    writeField(offsetof(PhoneState, seq), &state_.seq, sizeof state_.seq);
+    writeField(offsetof(PhoneState, status), &state_.status, sizeof state_.status);
+    writeField(offsetof(PhoneState, active), &state_.active, sizeof state_.active);
+    writeField(offsetof(PhoneState, loggedIn), &state_.loggedIn, sizeof state_.loggedIn);
+    writeField(offsetof(PhoneState, connected), &state_.connected, sizeof state_.connected);
+    writeField(offsetof(PhoneState, title), state_.title, sizeof state_.title);
+    writeField(offsetof(PhoneState, artist), state_.artist, sizeof state_.artist);
+    writeField(offsetof(PhoneState, album), state_.album, sizeof state_.album);
+    writeField(offsetof(PhoneState, device), state_.device, sizeof state_.device);
+    writeField(offsetof(PhoneState, message), state_.message, sizeof state_.message);
+    state_.seq = odd + 1;
+    writeField(offsetof(PhoneState, seq), &state_.seq, sizeof state_.seq);
+}
+
+void PhoneBridge::sendRaw(const std::string &payload) {
+    std::lock_guard<std::mutex> lock(sendMx_);
+    if (fd_ >= 0) {
+        wsSend(fd_, 1, payload);
+    }
+}
+
+void PhoneBridge::sendCommand(const char *name) {
+    sendRaw(std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
+}
+
+void PhoneBridge::pollCommands() {
+    if (!phone_) {
+        return;
+    }
+    const auto control = process_.read<PhoneControl>(phone_ + offsetof(PhoneBox, control));
+    if (!control || control->seq == control->done || control->seq == 0) {
+        return;
+    }
+    const auto command = static_cast<PhoneControl::Command>(control->command);
+    std::lock_guard<std::mutex> lock(stateMx_);
+    switch (command) {
+    case PhoneControl::Command::TogglePlay:
+        sendCommand(state_.status == 1 ? "pause" : "play");
+        break;
+    case PhoneControl::Command::Next:
+        sendCommand("skip_next");
+        break;
+    case PhoneControl::Command::Previous:
+        sendCommand("skip_prev");
+        break;
+    case PhoneControl::Command::ToggleConnect:
+        sendCommand(state_.active ? "deactivate" : "activate");
+        break;
+    case PhoneControl::Command::None:
+        break;
+    }
+    uint32_t done = control->seq;
+    const Bytes doneBytes{reinterpret_cast<const uint8_t *>(&done), sizeof done};
+    process_.write(phone_ + offsetof(PhoneBox, control) + offsetof(PhoneControl, done), doneBytes);
+}
+
+void PhoneBridge::handle(const std::string &text) {
+    json message = json::parse(text, nullptr, false);
+    if (message.is_discarded() || !message.is_object()) {
+        return;
+    }
+    const std::string type = message.value("type", "");
+    if (type == "track_changed") {
+        sendCommand("get_state");
+    }
+    if (type == "auth_state") {
+        const bool loggedIn = message.value("logged_in", false);
+        state_.loggedIn = loggedIn ? 1 : 0;
+        state_.active = loggedIn && message.value("is_active", false) ? 1 : 0;
+        if (message.contains("device_name") && message["device_name"].is_string()) {
+            copyField(state_.device, sizeof state_.device, message["device_name"].get<std::string>());
+        }
+        if (loggedIn) {
+            sendCommand("get_state");
+        }
+    }
+    if (type == "device_changed") {
+        if (message.contains("is_active") && message["is_active"].is_boolean()) {
+            state_.active = message["is_active"].get<bool>() ? 1 : 0;
+        }
+        if (message.contains("device_name") && message["device_name"].is_string()) {
+            copyField(state_.device, sizeof state_.device, message["device_name"].get<std::string>());
+        }
+    }
+    if (type == "error" && message.contains("message") && message["message"].is_string()) {
+        copyField(state_.message, sizeof state_.message, message["message"].get<std::string>());
+    }
+
+    const json &state = message.contains("state") && message["state"].is_object() ? message["state"] : message;
+    if (state.contains("is_active") && state["is_active"].is_boolean()) {
+        state_.active = state["is_active"].get<bool>() ? 1 : 0;
+    }
+    if (state.contains("item") && state["item"].is_object()) {
+        const json &item = state["item"];
+        const json decorations = item.contains("decorations") && item["decorations"].is_object()
+                                     ? item["decorations"]
+                                     : json::object();
+        std::string artists;
+        const json &creators = decorations.contains("creators")
+                                   ? decorations["creators"]
+                                   : (item.contains("creators") ? item["creators"] : json());
+        if (creators.is_array()) {
+            for (const auto &creator : creators) {
+                const json &entry = creator.contains("entity") ? creator["entity"] : creator;
+                const std::string name = nameOf(entry);
+                if (!name.empty()) {
+                    artists += (artists.empty() ? "" : ", ") + name;
+                }
+            }
+        }
+        const json &parent = decorations.contains("parent")
+                                 ? decorations["parent"]
+                                 : (item.contains("parent") ? item["parent"] : json());
+        const std::string album =
+            parent.is_object() ? nameOf(parent.contains("entity") ? parent["entity"] : parent) : "";
+        const std::string title = nameOf(item);
+        if (!title.empty() && title != state_.title) {
+            log("phone: now playing: ", artists, " - ", title);
+        }
+        if (!title.empty()) {
+            copyField(state_.title, sizeof state_.title, title);
+            copyField(state_.artist, sizeof state_.artist, artists);
+            copyField(state_.album, sizeof state_.album, album);
+        }
+    }
+    if (state.contains("status") && state["status"].is_string()) {
+        const std::string status = state["status"].get<std::string>();
+        if (status == "playing") {
+            state_.status = 1;
+        } else if (status == "paused") {
+            state_.status = 2;
+        } else if (status == "idle") {
+            state_.status = 3;
+        }
+    }
+    state_.connected = 1;
+    copyField(state_.message, sizeof state_.message, "");
+    publish();
+}
+
+void PhoneBridge::run() {
+    resetState();
+    while (running_.load()) {
+        in_addr address{};
+        inet_pton(AF_INET, "127.0.0.1", &address);
+        const int fd = tcpConnect(address.s_addr, 9090, 2000);
+        if (fd < 0) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            continue;
+        }
+        uint8_t key[16];
+        for (auto &byte : key) {
+            byte = static_cast<uint8_t>(random32());
+        }
+        static const char *base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string nonce;
+        for (int i = 0; i < 16; i += 3) {
+            const uint32_t value = (uint32_t(key[i]) << 16) | (i + 1 < 16 ? uint32_t(key[i + 1]) << 8 : 0) |
+                                   (i + 2 < 16 ? uint32_t(key[i + 2]) : 0);
+            nonce += base64[(value >> 18) & 63];
+            nonce += base64[(value >> 12) & 63];
+            nonce += i + 1 < 16 ? base64[(value >> 6) & 63] : '=';
+            nonce += i + 2 < 16 ? base64[value & 63] : '=';
+        }
+        const std::string handshake = "GET / HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nUpgrade: websocket\r\n"
+                                      "Connection: Upgrade\r\nSec-WebSocket-Key: " +
+                                      nonce + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        bool good = sendAll(fd, handshake.data(), handshake.size());
+        std::string response;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (good && response.find("\r\n\r\n") == std::string::npos) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                good = false;
+                break;
+            }
+            pollfd pf{fd, POLLIN, 0};
+            if (poll(&pf, 1, 100) <= 0) {
+                continue;
+            }
+            char c = 0;
+            if (recv(fd, &c, 1, 0) != 1) {
+                good = false;
+                break;
+            }
+            response += c;
+            if (response.size() > 8192) {
+                good = false;
+            }
+        }
+        if (!good || response.find(" 101 ") == std::string::npos) {
+            close(fd);
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(sendMx_);
+            fd_ = fd;
+        }
+        {
+            std::lock_guard<std::mutex> lock(stateMx_);
+            state_.connected = 1;
+            copyField(state_.message, sizeof state_.message, "");
+            publish();
+        }
+        log("phone: connected to Soloist");
+        sendRaw("{\"type\":\"command\",\"command\":\"get_auth_state\"}");
+        sendRaw("{\"type\":\"command\",\"command\":\"get_state\"}");
+
+        std::string messageBuffer;
+        while (running_.load()) {
+            uint8_t header[2];
+            if (!readFull(fd, header, 2, running_)) {
+                break;
+            }
+            uint64_t size = header[1] & 0x7f;
+            if (size == 126) {
+                uint8_t ext[2];
+                if (!readFull(fd, ext, 2, running_)) {
+                    break;
+                }
+                size = (uint64_t(ext[0]) << 8) | ext[1];
+            } else if (size == 127) {
+                uint8_t ext[8];
+                if (!readFull(fd, ext, 8, running_)) {
+                    break;
+                }
+                size = 0;
+                for (int i = 0; i < 8; ++i) {
+                    size = (size << 8) | ext[i];
+                }
+            }
+            uint8_t mask[4] = {};
+            if ((header[1] & 0x80) && !readFull(fd, mask, 4, running_)) {
+                break;
+            }
+            if (size > (1u << 22)) {
+                break;
+            }
+            std::string data(static_cast<size_t>(size), '\0');
+            if (size && !readFull(fd, reinterpret_cast<uint8_t *>(data.data()), static_cast<size_t>(size), running_)) {
+                break;
+            }
+            if (header[1] & 0x80) {
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = static_cast<char>(static_cast<uint8_t>(data[i]) ^ mask[i % 4]);
+                }
+            }
+            const uint8_t op = header[0] & 0x0f;
+            if (op == 8) {
+                break;
+            }
+            if (op == 9) {
+                std::lock_guard<std::mutex> lock(sendMx_);
+                wsSend(fd, 10, data);
+                continue;
+            }
+            if (op == 1 || op == 0) {
+                messageBuffer += data;
+                if (messageBuffer.size() > (1u << 22)) {
+                    break;
+                }
+                if (header[0] & 0x80) {
+                    std::lock_guard<std::mutex> lock(stateMx_);
+                    handle(messageBuffer);
+                    messageBuffer.clear();
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(sendMx_);
+            fd_ = -1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(stateMx_);
+            state_.connected = 0;
+            publish();
+        }
+        close(fd);
+        log("phone: disconnected from Soloist");
+        if (running_.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }
+}
+
+} // namespace ol::loader

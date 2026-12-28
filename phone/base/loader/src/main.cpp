@@ -10,12 +10,14 @@
 
 #include <ps5/kernel.h>
 
+#include "core/shared.hpp"
 #include "ol_build.hpp"
 #include "ol_loader/code_hooks.hpp"
 #include "ol_loader/files.hpp"
 #include "ol_loader/inject.hpp"
 #include "ol_loader/log.hpp"
 #include "ol_loader/music_player.hpp"
+#include "ol_loader/phone_bridge.hpp"
 #include "ol_loader/remote.hpp"
 #include "ol_loader/verify.hpp"
 #include "ol_loader/wait.hpp"
@@ -209,6 +211,7 @@ int main() {
     CoreMailbox mailbox(game->process, core->shared);
     const CodeHooks codeHooks(game->process, core->shared + offsetof(SharedBlock, codeHooks), core->codeHooks);
     MusicPlayer music(game->process, core->shared + offsetof(SharedBlock, music), files::music);
+    PhoneBridge phone(game->process, core->shared + offsetof(SharedBlock, phone));
     constexpr uint32_t stepsBetweenPolls = 5;
     for (uint32_t step = 0; !game->process.isGone(); step++) {
         const bool isPollDue = step % stepsBetweenPolls == 0;
@@ -219,6 +222,7 @@ int main() {
         if (isPollDue || music.isPlaying()) {
             music.poll();
         }
+        phone.pollCommands();
         usleep(10'000);
     }
     log("game exited");

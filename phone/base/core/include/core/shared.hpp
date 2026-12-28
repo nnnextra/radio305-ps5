@@ -7,6 +7,37 @@
 
 namespace ol {
 
+/* Spotify state the loader gets from Soloist and publishes for the phone screen. */
+struct PhoneState {
+    static constexpr int32_t textSize = 128;
+
+    /* Odd while the loader writes it; even when stable. */
+    uint32_t seq;
+    uint32_t status;    /* 0 unknown, 1 playing, 2 paused, 3 idle */
+    uint32_t active;    /* active Spotify Connect device */
+    uint32_t loggedIn;
+    uint32_t connected; /* WebSocket to Soloist is up */
+    char title[textSize];
+    char artist[textSize];
+    char album[textSize];
+    char device[textSize];
+    char message[textSize];
+};
+
+/* Commands the core asks the loader to send to Soloist. */
+struct PhoneControl {
+    enum class Command : uint32_t { None = 0, TogglePlay = 1, Next = 2, Previous = 3, ToggleConnect = 4 };
+
+    uint32_t command;
+    uint32_t seq;  /* core increments after writing the command */
+    uint32_t done; /* loader writes the seq it handled */
+};
+
+struct PhoneBox {
+    PhoneState state;
+    PhoneControl control;
+};
+
 /*
  * The block the loader maps next to the core. The core writes log lines and saved settings into it;
  * the resident loader polls it through the debugger and does the file I/O. It tells what the
@@ -31,6 +62,7 @@ struct SharedBlock {
     volatile int32_t fanSpeed; /* in percent, 0 while not known */
     MusicBox music;
     CodeHookBox codeHooks;
+    PhoneBox phone;
 
     void log(const char *message);
     /* `write` returns the length of what it wrote. */

@@ -6,12 +6,14 @@
 #include "core/images.hpp"
 #include "core/panel.hpp"
 #include "core/play.hpp"
+#include "core/phone.hpp"
 #include "core/view.hpp"
 #include "core/widget.hpp"
 #include "ol/feature.hpp"
 #include "ol/game.hpp"
 #include "ol/gfx.hpp"
 #include "ol/log.hpp"
+#include "ol/text.hpp"
 
 namespace ol {
 
@@ -773,6 +775,43 @@ void MenuObjects::updateOverlay(const Overlay &overlay) {
 }
 
 /* Minimal proof of concept on the phone movie: 512 x 1024 stage. */
+void appendEscaped(TextWriter &out, const char *text, size_t limit) {
+    size_t i = 0;
+    for (; text[i] && i < limit; i++) {
+        const char c = text[i];
+        if (c == '&') {
+            out.append("&amp;");
+        } else if (c == '<') {
+            out.append("&lt;");
+        } else if (c == '>') {
+            out.append("&gt;");
+        } else if (c == '"') {
+            out.append("&quot;");
+        } else if (static_cast<unsigned char>(c) >= 0x20) {
+            out.append(c);
+        }
+    }
+    if (text[i]) {
+        out.append("...");
+    }
+}
+
+void placeLine(const gfx::Text &text, const Box &box, const char *font, int32_t size, const char *color, const char *body,
+               bool bold) {
+    char html[640];
+    TextWriter out(html);
+    out.append("<p align=\"center\"><font face=\"", font, "\" size=\"", size, "\" color=\"#", color, "\">");
+    if (bold) {
+        out.append("<b>");
+    }
+    appendEscaped(out, body, 64);
+    if (bold) {
+        out.append("</b>");
+    }
+    out.append("</font></p>");
+    text.place(html, box, true);
+}
+
 class PhoneObjects {
   public:
     bool prepare() {
@@ -799,33 +838,55 @@ class PhoneObjects {
 
     void forget() { __builtin_memset(static_cast<void *>(this), 0, sizeof *this); }
 
-    void draw() const {
+    void draw(const PhoneView &phone) const {
         background_.clear();
         background_.drawRound({.x = 0.0F, .y = 0.0F, .width = 512.0F, .height = 1024.0F}, 0.0F, 0x0B0D0C, 1.0);
         accent_.clear();
         accent_.drawRound({.x = 0.0F, .y = 0.0F, .width = 512.0F, .height = 12.0F}, 0.0F, 0x1DB954, 1.0);
         card_.clear();
-        card_.drawRound({.x = 56.0F, .y = 180.0F, .width = 400.0F, .height = 360.0F}, 28.0F, 0x16221B, 1.0);
-        heading_.place(
-            "<p align=\"center\"><font face=\"$font14\" size=\"34\" color=\"#1DB954\"><b>Spotify</b></font></p>",
-            {.x = 56.0F, .y = 60.0F, .width = 400.0F, .height = 70.0F});
-        track_.place(
-            "<p align=\"center\"><font face=\"$font14\" size=\"24\" color=\"#FFFFFF\"><b>Now playing</b></font></p>",
-            {.x = 56.0F, .y = 260.0F, .width = 400.0F, .height = 50.0F});
-        artist_.place(
-            "<p align=\"center\"><font face=\"$font15\" size=\"18\" color=\"#B3B3B3\">Connect from the Spotify app</font></p>",
-            {.x = 56.0F, .y = 330.0F, .width = 400.0F, .height = 50.0F});
-        hint_.place(
-            "<p align=\"center\"><font face=\"$font15\" size=\"15\" color=\"#B3B3B3\">Radio 305 phone proof of concept</font></p>",
-            {.x = 40.0F, .y = 900.0F, .width = 432.0F, .height = 60.0F});
+        card_.drawRound({.x = 56.0F, .y = 150.0F, .width = 400.0F, .height = 350.0F}, 28.0F, 0x16221B, 1.0);
+        art_.clear();
+        art_.drawRound({.x = 146.0F, .y = 180.0F, .width = 220.0F, .height = 220.0F}, 100.0F, 0x1F3B2C, 1.0);
+
+        placeLine(heading_, {.x = 56.0F, .y = 52.0F, .width = 400.0F, .height = 70.0F}, "$font14", 34, "1DB954", "Spotify",
+                  true);
+        const char *title = phone.title[0] ? phone.title : "Nothing playing";
+        const char *artist = phone.artist[0] ? phone.artist : (phone.connected ? "Open Spotify and pick a song" : "");
+        placeLine(track_, {.x = 40.0F, .y = 560.0F, .width = 432.0F, .height = 54.0F}, "$font14", 24, "FFFFFF", title, true);
+        placeLine(artist_, {.x = 40.0F, .y = 620.0F, .width = 432.0F, .height = 44.0F}, "$font15", 18, "B3B3B3", artist,
+                  false);
+
+        const char *status = "Connecting to Soloist...";
+        if (phone.connected) {
+            if (!phone.loggedIn) {
+                status = "Spotify signed out";
+            } else if (!phone.active) {
+                status = "Connect from the Spotify app";
+            } else if (phone.status == 1) {
+                status = "Playing";
+            } else if (phone.status == 2) {
+                status = "Paused";
+            } else {
+                status = "Ready";
+            }
+        }
+        placeLine(status_, {.x = 40.0F, .y = 700.0F, .width = 432.0F, .height = 40.0F}, "$font15", 16, "D2D2D2", status,
+                  false);
+        const char *device = phone.device[0] ? phone.device : "Grand Theft Auto 6";
+        placeLine(device_, {.x = 40.0F, .y = 745.0F, .width = 432.0F, .height = 36.0F}, "$font15", 14, "8A8A8A", device,
+                  false);
+        placeLine(hint_,
+                  {.x = 30.0F, .y = 900.0F, .width = 452.0F, .height = 70.0F}, "$font15", 13, "B3B3B3",
+                  "Left/Right: prev/next   Triangle: play/pause   Square: connect   Circle: back", false);
     }
 
   private:
     bool build() {
         if (!root_.openRoot() || !screen_.create("flash.display.Sprite") || !root_.addChild(screen_) ||
-            !background_.create(screen_) || !card_.create(screen_) || !accent_.create(screen_) || !shadow_.create() ||
-            !heading_.create(screen_, shadow_) || !track_.create(screen_, shadow_) ||
-            !artist_.create(screen_, shadow_) || !hint_.create(screen_, shadow_)) {
+            !background_.create(screen_) || !card_.create(screen_) || !art_.create(screen_) ||
+            !accent_.create(screen_) || !shadow_.create() || !heading_.create(screen_, shadow_) ||
+            !track_.create(screen_, shadow_) || !artist_.create(screen_, shadow_) ||
+            !status_.create(screen_, shadow_) || !device_.create(screen_, shadow_) || !hint_.create(screen_, shadow_)) {
             log("[ol] gfx phone ui failed");
             return false;
         }
@@ -836,11 +897,14 @@ class PhoneObjects {
     gfx::Object screen_;
     gfx::Shape background_;
     gfx::Shape card_;
+    gfx::Shape art_;
     gfx::Shape accent_;
     gfx::TextShadow shadow_;
     gfx::Text heading_;
     gfx::Text track_;
     gfx::Text artist_;
+    gfx::Text status_;
+    gfx::Text device_;
     gfx::Text hint_;
     bool ready_ = false;
     uint32_t failures_ = 0;
@@ -850,6 +914,7 @@ class PhoneObjects {
 /* Render-thread state. The view is too large for that thread's stack. */
 MenuObjects objects;
 PhoneObjects phoneObjects;
+PhoneView phoneView = {};
 View view = {};
 
 /* Shared with the tick. */
@@ -897,8 +962,9 @@ bool isRenderReady() {
 void renderMenu(const void *holder) {
     if (void *phone = holder ? selectPhone(holder, dropPhoneObjects) : nullptr) {
         gfx::setMovie(phone);
-        if (phoneObjects.prepare()) {
-            phoneObjects.draw();
+        if (readPhoneView(phoneView) && phoneObjects.prepare()) {
+            phoneObjects.draw(phoneView);
+            notePhoneRendered();
         }
         return;
     }

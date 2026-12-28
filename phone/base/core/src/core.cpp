@@ -8,6 +8,7 @@
 #include "core/notice.hpp"
 #include "core/panel.hpp"
 #include "core/play.hpp"
+#include "core/phone.hpp"
 #include "core/preview.hpp"
 #include "core/render.hpp"
 #include "core/search.hpp"
@@ -267,6 +268,13 @@ void runFrame() {
     updatePlay();
     updateKeyboard();
 
+    phoneFrame(input);
+    if (isPhoneActive()) {
+        const uint32_t hidden = phoneHiddenButtons();
+        input = withoutButtons(input, hidden);
+        controller = withoutButtons(controller, hidden);
+    }
+
     /* The open menu takes over the controller, so it may only be open while it is on screen. */
     const bool canShow = isInPlay() && isRenderReady();
     const bool usedWheel = updateQuickWheel(canShow);
@@ -459,6 +467,7 @@ PadAnswer ol_core_pad(uint32_t held, int8_t leftX, int8_t leftY, int8_t rightX, 
     if (menuOpen.load()) {
         hidden |= menuButtons.load();
     }
+    hidden |= phoneHiddenButtons();
     const uint32_t combo = openCombo.load();
     if (combo != 0 && (held & combo) == combo) {
         hidden |= combo;
