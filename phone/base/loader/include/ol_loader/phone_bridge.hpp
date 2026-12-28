@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "core/shared.hpp"
+#include "ol_loader/phone_catalog.hpp"
 #include "ol_loader/process.hpp"
 
 namespace ol::loader {
@@ -32,6 +33,7 @@ class PhoneBridge {
 
     Process process_;
     uint64_t phone_;
+    PhoneCatalog catalog_;
     std::atomic<bool> running_{true};
     std::thread thread_;
     std::mutex stateMx_;

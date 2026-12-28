@@ -146,6 +146,61 @@ void *newCoverImage() {
     return image;
 }
 
+void *newRgbaImage(const uint8_t *pixels, uint32_t width, uint32_t height, uint64_t sourcePitch) {
+    ImageSize size = {.width = width, .height = height};
+    void *image = addresses::gfxCreateImage.function<CreateImage>()(1, 1, &size, 0, 0, 0);
+    if (!image) {
+        return nullptr;
+    }
+    const auto *texture = reinterpret_cast<const void *>(field(image, values::imageTexture));
+    if (!texture) {
+        releaseImage(image);
+        return nullptr;
+    }
+    const uint64_t pitch = field(texture, values::texturePitch);
+    auto *data = reinterpret_cast<uint8_t *>(field(texture, values::textureData));
+    if (__builtin_memcmp(texture, &size, sizeof size) != 0 || !data || pitch < uint64_t{width} * 4 ||
+        field(texture, values::textureSize) < pitch * height) {
+        log("[ol] gfx image texture unexpected");
+        releaseImage(image);
+        return nullptr;
+    }
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *source = pixels + (uint64_t{y} * sourcePitch);
+        uint8_t *pixel = data + (uint64_t{y} * pitch);
+        for (uint32_t x = 0; x < width; x++, pixel += 4, source += 4) {
+            pixel[0] = source[0];
+            pixel[1] = source[1];
+            pixel[2] = source[2];
+            pixel[3] = 255;
+        }
+    }
+    return image;
+}
+
+void *newPhoneArtImage(uint32_t slot) {
+    const Host *const active = host();
+    if (!active || !active->shared || slot >= static_cast<uint32_t>(phoneArtSlots)) {
+        return nullptr;
+    }
+    const PhoneArtSlot &art = active->shared->phone.art.slots[slot];
+    const uint32_t before = __atomic_load_n(&art.seq, __ATOMIC_ACQUIRE);
+    if (before == 0 || (before & 1U) != 0) {
+        return nullptr;
+    }
+    void *image = newRgbaImage(art.pixels, static_cast<uint32_t>(phoneArtSize),
+                               static_cast<uint32_t>(phoneArtSize), uint64_t{phoneArtSize} * 4);
+    if (!image) {
+        return nullptr;
+    }
+    const uint32_t after = __atomic_load_n(&art.seq, __ATOMIC_ACQUIRE);
+    if (before != after) {
+        releaseImage(image);
+        return nullptr;
+    }
+    return image;
+}
+
 /* Whether we hold one of the game's blur requests. */
 bool blurWanted;
 
@@ -179,6 +234,22 @@ void *createImage(const void *creator, const void *args, const void *url) {
     }
     if (sameText(text, urls::cover)) {
         return newCoverImage();
+    }
+    static constexpr char artPrefix[] = "img://0/";
+    if (__builtin_memcmp(text, artPrefix, sizeof artPrefix - 1) == 0) {
+        uint32_t value = 0;
+        const char *digits = text + sizeof artPrefix - 1;
+        bool numeric = *digits != '\0';
+        for (const char *p = digits; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                numeric = false;
+                break;
+            }
+            value = value * 10 + static_cast<uint32_t>(*p - '0');
+        }
+        if (numeric && value >= urls::phoneArtBase && value < urls::phoneArtBase + phoneArtSlots) {
+            return newPhoneArtImage(value - urls::phoneArtBase);
+        }
     }
     const Picture picture = pictureAt(text);
     return isUsable(picture) ? newImage(picture) : nullptr;

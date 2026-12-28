@@ -39,12 +39,15 @@ struct PhoneControl {
         ToggleShuffle = 5,
         CycleRepeat = 6,
         SeekRelative = 7,
+        PlayUri = 8,
+        Search = 9,
     };
 
     uint32_t command;
     uint32_t seq;  /* core increments after writing the command */
     uint32_t done; /* loader writes the seq it handled */
     uint32_t value; /* signed milliseconds for SeekRelative */
+    char text[64]; /* Spotify URI for PlayUri, query for Search */
 };
 
 /* Album art the Radio 305 process wrote to /data/radio305/phone_cover.rgba. */
@@ -58,11 +61,50 @@ struct PhoneCover {
     uint8_t pixels[maxWidth * maxHeight * 4];
 };
 
+/* One cell in the Library recent grid or the Search results list. */
+struct PhoneItem {
+    static constexpr int32_t titleSize = 64;
+    static constexpr int32_t subtitleSize = 64;
+    static constexpr int32_t uriSize = 64;
+    uint32_t kind;    /* 0 song, 1 album, 2 playlist */
+    uint32_t artSlot; /* index into PhoneArt, 0xffffffff when no artwork is ready */
+    char title[titleSize];
+    char subtitle[subtitleSize];
+    char uri[uriSize];
+};
+
+inline constexpr int32_t phoneRecentMax = 6;
+inline constexpr int32_t phoneResultMax = 8;
+inline constexpr int32_t phoneArtSlots = 16;
+inline constexpr int32_t phoneArtSize = 128;
+
+struct PhoneLibrary {
+    uint32_t seq; /* odd while the loader writes it; even when stable */
+    uint32_t recentCount;
+    PhoneItem recent[phoneRecentMax];
+    uint32_t resultCount;
+    char query[64];
+    uint32_t searching;
+    PhoneItem results[phoneResultMax];
+};
+
+struct PhoneArtSlot {
+    uint32_t seq; /* odd while writing, even and non-zero when ready; 0 = no picture */
+    uint32_t reserved;
+    uint8_t pixels[phoneArtSize * phoneArtSize * 4];
+};
+
+struct PhoneArt {
+    PhoneArtSlot slots[phoneArtSlots];
+};
+
 struct PhoneBox {
     PhoneState state;
     PhoneControl control;
     uint32_t speakerMode; /* 1 while the player hears Spotify through the phone speaker */
     PhoneCover cover;
+    PhoneArt art;
+    PhoneLibrary library;
 };
 
 /*

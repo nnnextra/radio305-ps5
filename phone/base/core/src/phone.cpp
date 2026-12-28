@@ -1,6 +1,7 @@
 #include "core/phone.hpp"
 
 #include "core/host.hpp"
+#include "core/keyboard.hpp"
 #include "ol/game.hpp"
 #include "ol/gfx.hpp"
 #include "ol/log.hpp"
@@ -21,6 +22,7 @@ bool newsSelectedFlag;
 bool appOpenFlag;
 int32_t focusRow;
 int32_t focusIndex = 2;
+int32_t appPage;
 
 } // namespace
 
@@ -91,6 +93,7 @@ bool phoneAppOpen() {
 
 void setPhoneAppOpen(bool open) {
     if (open) {
+        __atomic_store_n(&appPage, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&focusRow, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&focusIndex, 2, __ATOMIC_RELEASE);
     }
@@ -103,6 +106,40 @@ int32_t phoneFocusRow() {
 
 int32_t phoneFocusIndex() {
     return __atomic_load_n(&focusIndex, __ATOMIC_ACQUIRE);
+}
+
+int32_t phoneAppPage() {
+    return __atomic_load_n(&appPage, __ATOMIC_ACQUIRE);
+}
+
+bool readPhoneLibrary(PhoneLibrary &out) {
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return false;
+    }
+    const PhoneLibrary &library = active->shared->phone.library;
+    for (uint32_t attempt = 0; attempt < 8; attempt++) {
+        const uint32_t before = __atomic_load_n(&library.seq, __ATOMIC_ACQUIRE);
+        if (before == 0 || (before & 1U) != 0) {
+            continue;
+        }
+        __builtin_memcpy(static_cast<void *>(&out), static_cast<const void *>(&library), sizeof out);
+        const uint32_t after = __atomic_load_n(&library.seq, __ATOMIC_ACQUIRE);
+        if (before == after && (after & 1U) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t phoneArtSeq(uint32_t slot) {
+    const Host *const active = host();
+    if (!active || !active->shared || slot >= static_cast<uint32_t>(phoneArtSlots)) {
+        return 0;
+    }
+    const PhoneArtSlot &artSlot = active->shared->phone.art.slots[slot];
+    const uint32_t seq = __atomic_load_n(&artSlot.seq, __ATOMIC_ACQUIRE);
+    return seq != 0 && (seq & 1U) == 0 ? seq : 0;
 }
 
 uint32_t phoneCoverKey() {
@@ -902,6 +939,47 @@ void phoneUpdateAudio(bool canRun) {
     }
 }
 
+void requestPhoneTextCommand(PhoneControl::Command command, const char *text) {
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return;
+    }
+    PhoneControl &control = active->shared->phone.control;
+    const uint32_t seq = __atomic_load_n(&control.seq, __ATOMIC_RELAXED);
+    const char *start = text ? text : "";
+    size_t i = 0;
+    for (; i + 1 < sizeof control.text && start[i]; i++) {
+        control.text[i] = start[i];
+    }
+    for (; i < sizeof control.text; i++) {
+        control.text[i] = '\0';
+    }
+    control.value = 0;
+    control.command = static_cast<uint32_t>(command);
+    __atomic_store_n(&control.seq, seq + 1, __ATOMIC_RELEASE);
+}
+
+void requestPhoneSearch() {
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return;
+    }
+    char start[sizeof PhoneControl::text] = {};
+    const PhoneLibrary &library = active->shared->phone.library;
+    const uint32_t seq = __atomic_load_n(&library.seq, __ATOMIC_ACQUIRE);
+    if ((seq & 1U) == 0) {
+        size_t i = 0;
+        for (; i + 1 < sizeof start && library.query[i]; i++) {
+            start[i] = library.query[i];
+        }
+    }
+    if (!typeText("Search Spotify", start, [](const char *text) {
+            requestPhoneTextCommand(PhoneControl::Command::Search, text);
+        })) {
+        log("[ol] phone search: keyboard unavailable");
+    }
+}
+
 uint32_t phonePadInput(uint32_t held) {
     static uint32_t previousHeld;
     const uint32_t pressed = held & ~previousHeld;
@@ -912,60 +990,206 @@ uint32_t phonePadInput(uint32_t held) {
         __atomic_store_n(&appOpenFlag, false, __ATOMIC_RELEASE);
         return 0;
     }
+    if (isTyping()) {
+        return 0; /* the game's keyboard takes the buttons while it is open */
+    }
     if (phoneAppOpen()) {
         int32_t row = __atomic_load_n(&focusRow, __ATOMIC_RELAXED);
         int32_t index = __atomic_load_n(&focusIndex, __ATOMIC_RELAXED);
+        int32_t page = __atomic_load_n(&appPage, __ATOMIC_RELAXED);
+        if (page < 0 || page > 2) {
+            page = 0;
+        }
         uint32_t sound = 0;
         uint32_t haptic = 0;
-        if ((pressed & buttons::padLeft) != 0) {
-            if (row == 0) {
-                index = (index + 4) % 5;
+        PhoneLibrary lib = {};
+        static_cast<void>(readPhoneLibrary(lib));
+        const int32_t searchCount = lib.query[0] ? static_cast<int32_t>(lib.resultCount)
+                                                 : static_cast<int32_t>(lib.recentCount);
+        const int32_t recentCount = static_cast<int32_t>(lib.recentCount);
+        const auto enterContent = [&]() {
+            if (page == 0) {
+                row = 0;
+                index = 2;
             } else {
-                requestPhoneCommand(PhoneControl::Command::SeekRelative, static_cast<uint32_t>(-10000));
+                row = 0;
+                index = 0;
             }
-            sound = 0x5e1d47a4u;
-            haptic = 90;
-        } else if ((pressed & buttons::padRight) != 0) {
-            if (row == 0) {
-                index = (index + 1) % 5;
+        };
+
+        if ((pressed & buttons::circle) != 0) {
+            if (page != 0) {
+                page = 0;
+                row = 0;
+                index = 2;
             } else {
-                requestPhoneCommand(PhoneControl::Command::SeekRelative, 10000u);
+                setPhoneAppOpen(false);
             }
-            sound = 0x5e1d47a4u;
+            sound = 0x37418674u;
             haptic = 90;
-        } else if ((pressed & buttons::padUp) != 0) {
-            row = 0;
-            sound = 0x5e1d47a4u;
-            haptic = 80;
-        } else if ((pressed & buttons::padDown) != 0) {
-            row = 1;
-            sound = 0x5e1d47a4u;
-            haptic = 80;
-        } else if ((pressed & buttons::cross) != 0) {
+        } else if (row == 2) {
+            /* Bottom navigation: Left/Right changes the page, Cross/Up enters its content. */
+            if ((pressed & buttons::padLeft) != 0) {
+                page = (page + 2) % 3;
+                index = page;
+                sound = 0x5e1d47a4u;
+                haptic = 90;
+            } else if ((pressed & buttons::padRight) != 0) {
+                page = (page + 1) % 3;
+                index = page;
+                sound = 0x5e1d47a4u;
+                haptic = 90;
+            } else if ((pressed & buttons::cross) != 0 || (pressed & buttons::padUp) != 0) {
+                enterContent();
+                sound = 0x45021b6fu;
+                haptic = 100;
+            }
+        } else if (page == 0) {
+            /* Home (Now Playing): row 0 transport, row 1 seek (above it), row 2 navigation (below). */
             if (row == 0) {
-                switch (index) {
-                case 0:
-                    requestPhoneCommand(PhoneControl::Command::ToggleShuffle);
-                    break;
-                case 1:
-                    requestPhoneCommand(PhoneControl::Command::Previous);
-                    break;
-                case 2:
-                    requestPhoneCommand(PhoneControl::Command::TogglePlay);
-                    break;
-                case 3:
-                    requestPhoneCommand(PhoneControl::Command::Next);
-                    break;
-                default:
-                    requestPhoneCommand(PhoneControl::Command::CycleRepeat);
-                    break;
+                if ((pressed & buttons::padLeft) != 0) {
+                    index = (index + 4) % 5;
+                    sound = 0x5e1d47a4u;
+                    haptic = 90;
+                } else if ((pressed & buttons::padRight) != 0) {
+                    index = (index + 1) % 5;
+                    sound = 0x5e1d47a4u;
+                    haptic = 90;
+                } else if ((pressed & buttons::padUp) != 0) {
+                    row = 1;
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::padDown) != 0) {
+                    row = 2;
+                    index = page;
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::cross) != 0) {
+                    switch (index) {
+                    case 0:
+                        requestPhoneCommand(PhoneControl::Command::ToggleShuffle);
+                        break;
+                    case 1:
+                        requestPhoneCommand(PhoneControl::Command::Previous);
+                        break;
+                    case 2:
+                        requestPhoneCommand(PhoneControl::Command::TogglePlay);
+                        break;
+                    case 3:
+                        requestPhoneCommand(PhoneControl::Command::Next);
+                        break;
+                    default:
+                        requestPhoneCommand(PhoneControl::Command::CycleRepeat);
+                        break;
+                    }
+                    sound = 0x45021b6fu;
+                    haptic = 140;
                 }
-                haptic = 140;
-            } else {
-                haptic = 80;
+            } else if (row == 1) {
+                if ((pressed & buttons::padLeft) != 0) {
+                    requestPhoneCommand(PhoneControl::Command::SeekRelative, static_cast<uint32_t>(-10000));
+                    sound = 0x5e1d47a4u;
+                    haptic = 90;
+                } else if ((pressed & buttons::padRight) != 0) {
+                    requestPhoneCommand(PhoneControl::Command::SeekRelative, 10000u);
+                    sound = 0x5e1d47a4u;
+                    haptic = 90;
+                } else if ((pressed & buttons::padDown) != 0) {
+                    row = 0;
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                }
             }
-            sound = 0x45021b6fu;
-        } else if ((pressed & buttons::triangle) != 0) {
+        } else if (page == 1) {
+            /* Search: row 0 search field, row 1 result list, row 2 navigation. */
+            if (row == 0) {
+                if ((pressed & buttons::cross) != 0) {
+                    requestPhoneSearch();
+                    sound = 0x45021b6fu;
+                    haptic = 100;
+                } else if ((pressed & buttons::padDown) != 0) {
+                    if (searchCount > 0) {
+                        row = 1;
+                        if (index < 0 || index >= searchCount) {
+                            index = 0;
+                        }
+                    } else {
+                        row = 2;
+                        index = page;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                }
+            } else if (row == 1) {
+                if ((pressed & buttons::padUp) != 0) {
+                    if (index <= 0) {
+                        row = 0;
+                        index = 0;
+                    } else {
+                        index--;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::padDown) != 0) {
+                    if (index >= searchCount - 1) {
+                        row = 2;
+                        index = page;
+                    } else {
+                        index++;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::cross) != 0) {
+                    if (index >= 0 && index < searchCount) {
+                        const PhoneItem &item = lib.query[0] ? lib.results[index] : lib.recent[index];
+                        if (item.uri[0]) {
+                            requestPhoneTextCommand(PhoneControl::Command::PlayUri, item.uri);
+                        }
+                    }
+                    sound = 0x45021b6fu;
+                    haptic = 140;
+                }
+            }
+        } else {
+            /* Library: row 0 recent grid (two columns), row 2 navigation. */
+            if (row == 0) {
+                if ((pressed & buttons::padLeft) != 0) {
+                    if (index > 0) {
+                        index--;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::padRight) != 0) {
+                    if (index + 1 < recentCount) {
+                        index++;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::padUp) != 0) {
+                    if (index >= 2) {
+                        index -= 2;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::padDown) != 0) {
+                    if (index + 2 < recentCount) {
+                        index += 2;
+                    } else {
+                        row = 2;
+                        index = page;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::cross) != 0) {
+                    if (index >= 0 && index < recentCount && lib.recent[index].uri[0]) {
+                        requestPhoneTextCommand(PhoneControl::Command::PlayUri, lib.recent[index].uri);
+                    }
+                    sound = 0x45021b6fu;
+                    haptic = 140;
+                }
+            }
+        }
+        if ((pressed & buttons::triangle) != 0) {
             requestPhoneCommand(PhoneControl::Command::TogglePlay);
             sound = 0x5e1d47a4u;
             haptic = 100;
@@ -981,16 +1205,15 @@ uint32_t phonePadInput(uint32_t held) {
             requestPhoneCommand(PhoneControl::Command::Next);
             sound = 0x5e1d47a4u;
             haptic = 100;
-        } else if ((pressed & buttons::circle) != 0) {
-            setPhoneAppOpen(false);
-            sound = 0x37418674u;
-            haptic = 90;
         }
         if (row != __atomic_load_n(&focusRow, __ATOMIC_RELAXED)) {
             __atomic_store_n(&focusRow, row, __ATOMIC_RELEASE);
         }
         if (index != __atomic_load_n(&focusIndex, __ATOMIC_RELAXED)) {
             __atomic_store_n(&focusIndex, index, __ATOMIC_RELEASE);
+        }
+        if (page != __atomic_load_n(&appPage, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&appPage, page, __ATOMIC_RELEASE);
         }
         if (sound != 0) {
             phoneRequestSound(sound);
@@ -1011,5 +1234,4 @@ uint32_t phonePadInput(uint32_t held) {
     }
     return 0;
 }
-
 } // namespace ol

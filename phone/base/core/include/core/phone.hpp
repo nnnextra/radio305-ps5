@@ -74,6 +74,9 @@ void phoneServiceHaptic();
 /* Focus inside the full Spotify app (nav + render). */
 int32_t phoneFocusRow();
 int32_t phoneFocusIndex();
+int32_t phoneAppPage(); /* 0 Home (Now Playing), 1 Search, 2 Library */
+bool readPhoneLibrary(PhoneLibrary &out);
+uint32_t phoneArtSeq(uint32_t slot);
 
 /* Album art sequence; 0 when there is none. */
 uint32_t phoneCoverKey();

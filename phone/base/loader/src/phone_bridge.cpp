@@ -203,7 +203,8 @@ std::string nameOf(const json &entity) {
 
 } // namespace
 
-PhoneBridge::PhoneBridge(Process process, uint64_t phoneAddress) : process_(process), phone_(phoneAddress) {
+PhoneBridge::PhoneBridge(Process process, uint64_t phoneAddress)
+    : process_(process), phone_(phoneAddress), catalog_(process, phoneAddress) {
     thread_ = std::thread(&PhoneBridge::run, this);
 }
 
@@ -354,6 +355,7 @@ void PhoneBridge::pollCommands() {
     if (!phone_) {
         return;
     }
+    catalog_.poll();
     pollCover();
     pollSpeakerMode();
 
@@ -455,6 +457,20 @@ void PhoneBridge::pollCommands() {
         state_.positionMs = targetMs;
         lastPositionPublishMs_ = now;
         publish();
+        break;
+    }
+    case PhoneControl::Command::PlayUri: {
+        char uri[sizeof control->text + 1] = {};
+        std::memcpy(uri, control->text, sizeof control->text);
+        log("phone: play uri ", uri);
+        sendRaw(std::string("{\"type\":\"command\",\"command\":\"play\",\"uri\":\"") + uri + "\"}");
+        break;
+    }
+    case PhoneControl::Command::Search: {
+        char query[sizeof control->text + 1] = {};
+        std::memcpy(query, control->text, sizeof control->text);
+        log("phone: search \"", query, "\"");
+        catalog_.requestSearch(query);
         break;
     }
     case PhoneControl::Command::None:
