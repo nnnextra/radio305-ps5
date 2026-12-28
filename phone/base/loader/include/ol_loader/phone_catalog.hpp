@@ -51,7 +51,6 @@ class PhoneCatalog {
     uint64_t lastPollMs_ = 0;
     uint64_t lastHistoryMs_ = 0;
     uint64_t lastCatalogCheckMs_ = 0;
-    uint64_t catalogStamp_ = 0;
     std::string userDir_;
     std::unordered_map<std::string, Track> tracks_;
     std::unordered_map<std::string, Album> albums_;
@@ -67,7 +66,6 @@ class PhoneCatalog {
     std::array<bool, ol::phoneArtSlots> slotLoaded_{};
     uint32_t librarySeq_ = 0;
     uint32_t publishedGen_ = 0;
-    uint32_t lastQuerySeq_ = 0;
 };
 
 }  // namespace ol::loader
