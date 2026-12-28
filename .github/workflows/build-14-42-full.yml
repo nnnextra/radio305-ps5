@@ -3309,6 +3309,8 @@ jobs:
           RADIO_FULL_PATCH
           git apply --check "$RUNNER_TEMP/ppsa01547-full.patch"
           git apply "$RUNNER_TEMP/ppsa01547-full.patch"
+          git apply --check "$GITHUB_WORKSPACE/.github/workflows/ppsa01547-phone.patch"
+          git apply "$GITHUB_WORKSPACE/.github/workflows/ppsa01547-phone.patch"
           grep -q 'PPSA01547' src/game/game_memory.hpp
           ! grep -q 'RADIO305_DRY_RUN=1\|RADIO305_MAP_ONLY=1' CMakeLists.txt
           grep -q 'RADIO305_NO_HOOK=1' CMakeLists.txt
