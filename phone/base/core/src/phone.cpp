@@ -504,10 +504,9 @@ constexpr uint64_t radioRequestRva = 0x69fe6a0ULL;
 constexpr uint64_t headphonesOnRva = 0x69fbe50ULL;
 
 constexpr uint64_t ringBlockOffset = 0x3F000;
-constexpr uint64_t ringStateOffset = 0x1000;
-constexpr uint64_t ringOffset = 0x4000;
+constexpr uint64_t phoneRingOffset = 0x18000;
 constexpr uint32_t ringFrames = 16384;
-constexpr uint32_t ringWposOffset = 0x24;
+constexpr uint64_t phoneRingWposOffset = 0x1F00;
 
 enum SystemSoundIndex {
     soundAudioInit = 0,
@@ -620,8 +619,7 @@ void *phoneAudioThread(void *) {
                             tag[1] == block;
             }
             if (haveBlock) {
-                wpos = *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(block + ringStateOffset +
-                                                                                       ringWposOffset));
+                wpos = *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(block + phoneRingWposOffset));
             }
         }
         bool filled = false;
@@ -640,7 +638,7 @@ void *phoneAudioThread(void *) {
                 if (available > static_cast<int32_t>(ringFrames - 2048)) {
                     cursor = wpos - 2400;
                 }
-                const auto *ring = reinterpret_cast<const volatile int16_t *>(static_cast<uintptr_t>(block + ringOffset));
+                const auto *ring = reinterpret_cast<const volatile int16_t *>(static_cast<uintptr_t>(block + phoneRingOffset));
                 const uint32_t pos = cursor & (ringFrames - 1);
                 for (uint32_t i = 0; i < 512; i++) {
                     const uint32_t index = (pos * 2 + i) & ((ringFrames * 2) - 1);
@@ -728,7 +726,7 @@ void phoneUpdateAudio(bool canRun) {
     static uint32_t lastState = 99;
     static bool loggedCar;
 
-    const bool app = phoneAppOpen() && isPhoneActive();
+    const bool app = phoneAppOpen();
     const bool inVehicle = static_cast<bool>(Player::current().vehicle());
     bool phoneSpeaker = false;
     bool carRadio = false;

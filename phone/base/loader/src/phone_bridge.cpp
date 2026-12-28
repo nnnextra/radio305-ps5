@@ -14,6 +14,7 @@
 #include <vector>
 #include <cstddef>
 #include <cstring>
+#include <cstdio>
 #include <random>
 
 #include <nlohmann/json.hpp>
@@ -273,13 +274,16 @@ void PhoneBridge::sendCommand(const char *name) {
 }
 
 void PhoneBridge::writeSpeakerModeFile(bool on) {
-    const int fd = open("/data/radio305/phone_mode", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    constexpr const char *temp = "/data/radio305/phone_mode.tmp";
+    constexpr const char *finalPath = "/data/radio305/phone_mode";
+    const int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         return;
     }
     const char text[2] = {on ? '1' : '0', '\n'};
     static_cast<void>(write(fd, text, sizeof text));
     close(fd);
+    static_cast<void>(rename(temp, finalPath));
 }
 
 void PhoneBridge::pollSpeakerMode() {

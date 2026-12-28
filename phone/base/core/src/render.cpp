@@ -959,6 +959,9 @@ class PhoneObjects {
         appCanvas_.setVisible(false);
         tileCanvas_.setVisible(false);
         cover_.hide();
+        coverLayer_.setVisible(false);
+        coverLayer_.mask().setVisible(false);
+        appKicker_.setVisible(false);
         appBrand_.setVisible(false);
         appStatus_.setVisible(false);
         appTitle_.setVisible(false);
@@ -977,21 +980,28 @@ class PhoneObjects {
         hideAll();
         constexpr float width = 512.0F;
         constexpr float height = 1024.0F;
+        constexpr uint32_t green = 0x1ED760;
+        constexpr uint32_t surface = 0x17201B;
+        constexpr uint32_t border = 0x26342C;
+        constexpr uint32_t muted = 0x8F9893;
         const int32_t focusRow = phoneFocusRow();
         const int32_t focusIndex = phoneFocusIndex();
         const int32_t index = focusIndex < 0 ? 0 : (focusIndex > 4 ? 4 : focusIndex);
+
         appCanvas_.setVisible(true);
         appCanvas_.clear();
-        appCanvas_.drawRound({.x = 0.0F, .y = 0.0F, .width = width, .height = height}, 0.0F, 0x121212, 1.0);
-        appCanvas_.drawEllipse({.x = 318.0F, .y = -130.0F, .width = 270.0F, .height = 270.0F}, 0x1ED760, 0.10);
+        appCanvas_.drawRound({.x = 0.0F, .y = 0.0F, .width = width, .height = height}, 0.0F, 0x0E1411, 1.0);
+        appCanvas_.drawEllipse({.x = 300.0F, .y = -150.0F, .width = 300.0F, .height = 300.0F}, green, 0.13);
+        appCanvas_.drawEllipse({.x = -100.0F, .y = 700.0F, .width = 320.0F, .height = 320.0F}, green, 0.05);
 
         /* Top bar. */
-        appCanvas_.drawEllipse({.x = 26.0F, .y = 22.0F, .width = 36.0F, .height = 36.0F}, 0x1ED760, 1.0);
-        drawSpotifyLogo(appCanvas_, 44.0F, 40.0F, 36.0F, 0x000000);
-        appCanvas_.drawRound({.x = 348.0F, .y = 22.0F, .width = 144.0F, .height = 36.0F}, 18.0F, 0x1E1E1E, 1.0);
+        appCanvas_.drawEllipse({.x = 28.0F, .y = 22.0F, .width = 36.0F, .height = 36.0F}, green, 1.0);
+        drawSpotifyLogo(appCanvas_, 46.0F, 40.0F, 36.0F, 0x000000);
+        appCanvas_.drawRound({.x = 342.0F, .y = 21.0F, .width = 152.0F, .height = 38.0F}, 19.0F, border, 1.0);
+        appCanvas_.drawRound({.x = 343.5F, .y = 22.5F, .width = 149.0F, .height = 35.0F}, 17.5F, surface, 1.0);
 
         const char *statusLabel = "Ready";
-        uint32_t dotColor = 0x8A8A8A;
+        uint32_t dotColor = muted;
         if (!phone.connected) {
             statusLabel = "Connecting";
         } else if (!phone.loggedIn) {
@@ -1000,81 +1010,89 @@ class PhoneObjects {
             statusLabel = "Inactive";
         } else if (phone.status == 1) {
             statusLabel = "Playing";
-            dotColor = 0x1ED760;
+            dotColor = green;
         } else if (phone.status == 2) {
             statusLabel = "Paused";
             dotColor = 0xB3B3B3;
         }
-        appCanvas_.drawEllipse({.x = 361.0F, .y = 35.5F, .width = 9.0F, .height = 9.0F}, dotColor, 1.0);
+        appCanvas_.drawEllipse({.x = 358.0F, .y = 35.0F, .width = 10.0F, .height = 10.0F}, dotColor, 1.0);
 
-        /* Album artwork placeholder (covered by the image once it loads). */
-        appCanvas_.drawRound({.x = 76.0F, .y = 104.0F, .width = 360.0F, .height = 360.0F}, 18.0F, 0x1A3D2B, 1.0);
-        appCanvas_.drawRound({.x = 88.0F, .y = 116.0F, .width = 336.0F, .height = 336.0F}, 14.0F, 0x215C3B, 1.0);
-        appCanvas_.drawEllipse({.x = 166.0F, .y = 194.0F, .width = 180.0F, .height = 180.0F}, 0x1ED760, 1.0);
+        /* Album artwork placeholder (covered by the masked image once loaded). */
+        appCanvas_.drawRound({.x = 70.0F, .y = 98.0F, .width = 372.0F, .height = 372.0F}, 30.0F, 0x000000, 0.25);
+        appCanvas_.drawRound({.x = 76.0F, .y = 104.0F, .width = 360.0F, .height = 360.0F}, 26.0F, border, 1.0);
+        appCanvas_.drawRound({.x = 79.0F, .y = 107.0F, .width = 354.0F, .height = 354.0F}, 23.0F, 0x14231C, 1.0);
+        appCanvas_.drawEllipse({.x = 166.0F, .y = 194.0F, .width = 180.0F, .height = 180.0F}, green, 1.0);
         drawSpotifyLogo(appCanvas_, 256.0F, 284.0F, 180.0F, 0x000000);
 
         /* Progress bar. */
         const uint32_t duration = phone.durationMs;
         const uint32_t position = duration > 0 && phone.positionMs > duration ? duration : phone.positionMs;
-        const float fraction = duration > 0 ? static_cast<float>(position) / static_cast<float>(duration) : 0.0F;
+        const float totalSeconds = duration > 0 ? static_cast<float>(position) / static_cast<float>(duration) : 0.0F;
         if (focusRow == 1) {
-            appCanvas_.drawRound({.x = 32.0F, .y = 604.0F, .width = 448.0F, .height = 42.0F}, 21.0F, 0x1E1E1E,
+            appCanvas_.drawRound({.x = 30.0F, .y = 606.0F, .width = 452.0F, .height = 40.0F}, 20.0F, border, 1.0);
+            appCanvas_.drawRound({.x = 31.5F, .y = 607.5F, .width = 449.0F, .height = 37.0F}, 18.5F, surface,
                                  1.0);
         }
-        const float barY = focusRow == 1 ? 621.0F : 622.0F;
+        const float barY = focusRow == 1 ? 622.0F : 624.0F;
         const float barH = focusRow == 1 ? 6.0F : 4.0F;
-        appCanvas_.drawRound({.x = 46.0F, .y = barY, .width = 420.0F, .height = barH}, barH * 0.5F, 0x4A4A4A,
-                             1.0);
-        const float played = 420.0F * fraction;
-        if (fraction > 0.0F) {
-            appCanvas_.drawRound({.x = 46.0F, .y = barY, .width = played, .height = barH}, barH * 0.5F, 0xFFFFFF,
+        appCanvas_.drawRound({.x = 48.0F, .y = barY, .width = 416.0F, .height = barH}, barH * 0.5F, 0x39443E, 1.0);
+        const float played = 416.0F * totalSeconds;
+        if (totalSeconds > 0.0F) {
+            appCanvas_.drawRound({.x = 48.0F, .y = barY, .width = played, .height = barH}, barH * 0.5F, 0xFFFFFF,
                                  1.0);
         }
-        const float knobX = 46.0F + played;
+        const float knobX = 48.0F + played;
         if (focusRow == 1) {
-            appCanvas_.drawEllipse({.x = knobX - 8.0F, .y = 616.0F, .width = 16.0F, .height = 16.0F}, 0x1ED760,
+            appCanvas_.drawEllipse({.x = knobX - 8.0F, .y = 617.0F, .width = 16.0F, .height = 16.0F}, green, 1.0);
+            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = 620.0F, .width = 10.0F, .height = 10.0F}, 0xFFFFFF,
                                    1.0);
-            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = 619.0F, .width = 10.0F, .height = 10.0F}, 0xFFFFFF,
+        } else if (totalSeconds > 0.0F) {
+            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = 620.0F, .width = 10.0F, .height = 10.0F}, 0xFFFFFF,
                                    1.0);
-        } else if (fraction > 0.0F) {
-            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = 619.0F, .width = 10.0F, .height = 10.0F}, 0xFFFFFF,
-                                   1.0);
-        }
-
-        /* Focus highlight on the transport row. */
-        if (focusRow == 0) {
-            if (index == 2) {
-                appCanvas_.drawEllipse({.x = 214.0F, .y = 650.0F, .width = 84.0F, .height = 84.0F}, 0x1ED760, 1.0);
-            } else {
-                const float cx =
-                    index == 0 ? 88.0F : (index == 1 ? 152.0F : (index == 3 ? 360.0F : 424.0F));
-                appCanvas_.drawEllipse({.x = cx - 29.0F, .y = 663.0F, .width = 58.0F, .height = 58.0F}, 0x1ED760,
-                                       1.0);
-                appCanvas_.drawEllipse({.x = cx - 25.0F, .y = 667.0F, .width = 50.0F, .height = 50.0F}, 0x121212,
-                                       1.0);
-            }
         }
 
         /* Playback controls. */
-        const uint32_t shuffleColor = phone.shuffle != 0 ? 0x1ED760 : 0xE6E6E6;
-        const uint32_t repeatColor = phone.repeat != 0 ? 0x1ED760 : 0xE6E6E6;
-        drawShuffle(appCanvas_, 88.0F, 692.0F, shuffleColor);
-        drawPrevious(appCanvas_, 152.0F, 692.0F, 0xFFFFFF);
-        appCanvas_.drawEllipse({.x = 218.0F, .y = 654.0F, .width = 76.0F, .height = 76.0F}, 0xFFFFFF, 1.0);
-        if (phone.status == 1) {
-            appCanvas_.drawRound({.x = 243.0F, .y = 674.0F, .width = 9.0F, .height = 36.0F}, 3.0F, 0x121212, 1.0);
-            appCanvas_.drawRound({.x = 260.0F, .y = 674.0F, .width = 9.0F, .height = 36.0F}, 3.0F, 0x121212, 1.0);
+        const float controlY = 706.0F;
+        const auto drawControlBody = [&](float cx, int32_t item) {
+            const bool focused = focusRow == 0 && index == item;
+            appCanvas_.drawEllipse({.x = cx - (focused ? 30.0F : 28.0F), .y = controlY - (focused ? 30.0F : 28.0F),
+                                    .width = focused ? 60.0F : 56.0F, .height = focused ? 60.0F : 56.0F},
+                                   focused ? green : border, 1.0);
+            appCanvas_.drawEllipse({.x = cx - 26.0F, .y = controlY - 26.0F, .width = 52.0F, .height = 52.0F}, surface,
+                                   1.0);
+        };
+        drawControlBody(88.0F, 0);
+        drawControlBody(152.0F, 1);
+        drawControlBody(360.0F, 3);
+        drawControlBody(424.0F, 4);
+        if (focusRow == 0 && index == 2) {
+            appCanvas_.drawEllipse({.x = 212.0F, .y = controlY - 44.0F, .width = 88.0F, .height = 88.0F}, green, 1.0);
         } else {
-            drawTriangle(appCanvas_, 247.0F, 672.0F, 247.0F, 712.0F, 282.0F, 692.0F, 0x121212);
+            appCanvas_.drawEllipse({.x = 206.0F, .y = controlY - 50.0F, .width = 100.0F, .height = 100.0F}, green,
+                                   0.10);
         }
-        drawNext(appCanvas_, 360.0F, 692.0F, 0xFFFFFF);
-        drawRepeat(appCanvas_, 424.0F, 692.0F, repeatColor);
+        const uint32_t shuffleColor = phone.shuffle != 0 ? green : 0xFFFFFF;
+        const uint32_t repeatColor = phone.repeat != 0 ? green : 0xFFFFFF;
+        drawShuffle(appCanvas_, 88.0F, controlY, shuffleColor);
+        drawPrevious(appCanvas_, 152.0F, controlY, 0xFFFFFF);
+        appCanvas_.drawEllipse({.x = 218.0F, .y = controlY - 38.0F, .width = 76.0F, .height = 76.0F}, 0xFFFFFF, 1.0);
+        if (phone.status == 1) {
+            appCanvas_.drawRound({.x = 243.0F, .y = controlY - 18.0F, .width = 9.0F, .height = 36.0F}, 3.0F,
+                                 0x0E1411, 1.0);
+            appCanvas_.drawRound({.x = 260.0F, .y = controlY - 18.0F, .width = 9.0F, .height = 36.0F}, 3.0F,
+                                 0x0E1411, 1.0);
+        } else {
+            drawTriangle(appCanvas_, 247.0F, controlY - 20.0F, 247.0F, controlY + 20.0F, 282.0F, controlY, 0x0E1411);
+        }
+        drawNext(appCanvas_, 360.0F, controlY, 0xFFFFFF);
+        drawRepeat(appCanvas_, 424.0F, controlY, repeatColor);
 
         /* Bottom navigation bar. */
-        appCanvas_.drawRound({.x = 0.0F, .y = 942.0F, .width = width, .height = 82.0F}, 0.0F, 0x0A0A0A, 1.0);
-        appCanvas_.drawRound({.x = 0.0F, .y = 941.0F, .width = width, .height = 1.5F}, 0.0F, 0x282828, 1.0);
+        appCanvas_.drawRound({.x = 0.0F, .y = 942.0F, .width = width, .height = 82.0F}, 0.0F, 0x0A0F0D, 1.0);
+        appCanvas_.drawRound({.x = 0.0F, .y = 941.0F, .width = width, .height = 1.5F}, 0.0F, 0x223029, 1.0);
+        appCanvas_.drawRound({.x = 72.0F, .y = 952.0F, .width = 48.0F, .height = 36.0F}, 18.0F, 0x17231D, 1.0);
         drawHomeIcon(appCanvas_, 96.0F, 969.0F, 0xFFFFFF);
-        drawSearchIcon(appCanvas_, 256.0F, 969.0F, 0xB3B3B3, 0x0A0A0A);
+        drawSearchIcon(appCanvas_, 256.0F, 969.0F, 0xB3B3B3, 0x0A0F0D);
         drawLibraryIcon(appCanvas_, 416.0F, 969.0F, 0xB3B3B3);
 
         char sub[160];
@@ -1105,44 +1123,57 @@ class PhoneObjects {
         const char *artist = phone.artist[0] ? phone.artist : (phone.title[0] ? "" : "Open Spotify and pick a song");
         const char *hint = focusRow == 1 ? "Left/Right Seek   Up Transport   Circle Back"
                                          : "D-pad Move   Cross Select   Triangle Play   Square Connect   Circle Back";
-        placePhoneText(appBrand_, {.x = 72.0F, .y = 22.0F, .width = 220.0F, .height = 40.0F}, "$font14", 26, "FFFFFF",
+        placePhoneText(appKicker_, {.x = 48.0F, .y = 72.0F, .width = 220.0F, .height = 20.0F}, "$font15", 10,
+                       "7F8A84", "NOW PLAYING", false, "left");
+        placePhoneText(appBrand_, {.x = 74.0F, .y = 22.0F, .width = 220.0F, .height = 40.0F}, "$font14", 26, "FFFFFF",
                        "Spotify", true, "left");
-        placePhoneText(appStatus_, {.x = 376.0F, .y = 23.0F, .width = 108.0F, .height = 34.0F}, "$font15", 14,
+        placePhoneText(appStatus_, {.x = 376.0F, .y = 23.0F, .width = 106.0F, .height = 34.0F}, "$font15", 13,
                        "D2D2D2", statusLabel, false, "left");
-        placePhoneText(appTitle_, {.x = 46.0F, .y = 488.0F, .width = 420.0F, .height = 42.0F}, "$font14", 27,
+        placePhoneText(appTitle_, {.x = 48.0F, .y = 488.0F, .width = 416.0F, .height = 42.0F}, "$font14", 27,
                        "FFFFFF", title, true, "left");
-        placePhoneText(appArtist_, {.x = 46.0F, .y = 530.0F, .width = 420.0F, .height = 34.0F}, "$font15", 19,
+        placePhoneText(appArtist_, {.x = 48.0F, .y = 530.0F, .width = 416.0F, .height = 30.0F}, "$font15", 18,
                        "B3B3B3", artist, false, "left");
-        placePhoneText(appSub_, {.x = 46.0F, .y = 566.0F, .width = 420.0F, .height = 28.0F}, "$font15", 14,
-                       "8A8A8A", sub, false, "left");
-        placePhoneText(appElapsed_, {.x = 46.0F, .y = 634.0F, .width = 120.0F, .height = 22.0F}, "$font15", 11,
-                       "8A8A8A", elapsed, false, "left");
-        placePhoneText(appDuration_, {.x = 346.0F, .y = 634.0F, .width = 120.0F, .height = 22.0F}, "$font15", 11,
-                       "8A8A8A", total, false, "right");
+        placePhoneText(appSub_, {.x = 48.0F, .y = 564.0F, .width = 416.0F, .height = 26.0F}, "$font15", 13,
+                       "8F9893", sub, false, "left");
+        placePhoneText(appElapsed_, {.x = 48.0F, .y = 648.0F, .width = 140.0F, .height = 22.0F}, "$font15", 11,
+                       "8F9893", elapsed, false, "left");
+        placePhoneText(appDuration_, {.x = 324.0F, .y = 648.0F, .width = 140.0F, .height = 22.0F}, "$font15", 11,
+                       "8F9893", total, false, "right");
         placePhoneText(appHint_, {.x = 2.0F, .y = 858.0F, .width = 508.0F, .height = 34.0F}, "$font15", 9,
-                       "8A8A8A", hint, false, "center");
+                       "7F8A84", hint, false, "center");
         placePhoneText(navHome_, {.x = 36.0F, .y = 994.0F, .width = 120.0F, .height = 24.0F}, "$font15", 13,
                        "FFFFFF", "Home", false, "center");
         placePhoneText(navSearch_, {.x = 196.0F, .y = 994.0F, .width = 120.0F, .height = 24.0F}, "$font15", 12,
-                       "B3B3B3", "Search", false, "center");
+                       "8F9893", "Search", false, "center");
         placePhoneText(navLibrary_, {.x = 336.0F, .y = 994.0F, .width = 160.0F, .height = 24.0F}, "$font15", 12,
-                       "B3B3B3", "Your Library", false, "center");
+                       "8F9893", "Your Library", false, "center");
 
         const uint32_t coverKey = phoneCoverKey();
+        bool coverLoaded = false;
         if (coverKey != 0) {
             cover_.show(urls::cover, coverKey);
             cover_.poll();
             if (cover_.isLoaded()) {
+                coverLayer_.mask().clear();
+                coverLayer_.mask().drawRound({.x = 88.0F, .y = 116.0F, .width = 336.0F, .height = 336.0F}, 20.0F,
+                                             0xFFFFFF, 1.0);
+                coverLayer_.mask().setVisible(true);
+                coverLayer_.setVisible(true);
                 cover_.place({.x = 88.0F, .y = 116.0F, .width = 336.0F, .height = 336.0F});
+                coverLoaded = true;
             } else {
                 cover_.hide();
+                coverLayer_.setVisible(false);
+                coverLayer_.mask().setVisible(false);
             }
         }
 
         static_cast<void>(root_.addChild(appCanvas_));
-        if (coverKey != 0 && cover_.isLoaded()) {
-            static_cast<void>(root_.addChild(cover_.object()));
+        if (coverLoaded) {
+            static_cast<void>(root_.addChild(coverLayer_.mask()));
+            static_cast<void>(root_.addChild(coverLayer_));
         }
+        static_cast<void>(root_.addChild(appKicker_));
         static_cast<void>(root_.addChild(appBrand_));
         static_cast<void>(root_.addChild(appStatus_));
         static_cast<void>(root_.addChild(appTitle_));
@@ -1171,7 +1202,11 @@ class PhoneObjects {
         tileCanvas_.setVisible(true);
         tileCanvas_.clear();
         if (newsSelected) {
-            tileCanvas_.drawEllipse({.x = x, .y = y, .width = w, .height = h}, 0xF5F5F7, 1.0);
+            const float ringInsetX = w * 0.03F;
+            const float ringInsetY = h * 0.03F;
+            tileCanvas_.drawEllipse({.x = x + ringInsetX, .y = y + ringInsetY, .width = w - (2.0F * ringInsetX),
+                                     .height = h - (2.0F * ringInsetY)},
+                                    0xF5F5F7, 1.0);
         }
         const float insetX = w * 0.07F;
         const float insetY = h * 0.07F;
@@ -1195,7 +1230,8 @@ class PhoneObjects {
 
   private:
     bool build() {
-        if (!root_.openRoot() || !appCanvas_.create(root_) || !tileCanvas_.create(root_) || !cover_.create(root_) ||
+        if (!root_.openRoot() || !appCanvas_.create(root_) || !tileCanvas_.create(root_) ||
+            !coverLayer_.create(root_) || !cover_.create(coverLayer_) || !appKicker_.createPlain(root_) ||
             !appBrand_.createPlain(root_) || !appStatus_.createPlain(root_) || !appTitle_.createPlain(root_) ||
             !appArtist_.createPlain(root_) || !appSub_.createPlain(root_) || !appElapsed_.createPlain(root_) ||
             !appDuration_.createPlain(root_) || !appHint_.createPlain(root_) || !navHome_.createPlain(root_) ||
@@ -1211,7 +1247,9 @@ class PhoneObjects {
     gfx::Object root_;
     gfx::Shape appCanvas_;
     gfx::Shape tileCanvas_;
+    gfx::MaskedLayer coverLayer_;
     gfx::Image cover_;
+    gfx::Text appKicker_;
     gfx::Text appBrand_;
     gfx::Text appStatus_;
     gfx::Text appTitle_;
