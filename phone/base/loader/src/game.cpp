@@ -113,8 +113,13 @@ void checkCode(GameCheck &check) {
 void checkData(GameCheck &check) {
     const Game &game = check.game;
     const bool isSizeGood = hasCodeSizeOf(game, *game.build);
-    const auto matched = static_cast<int32_t>(std::ranges::count_if(
-        knownSlots, [&](const KnownSlot &slot) { return isExpectedIn(game, valueOf(game, slot), slot.routine); }));
+    int32_t matched = 0;
+    for (const KnownSlot &slot : knownSlots) {
+        /* Radio 305 owns the sound slot with its mixer. The phone app does not use the music hook, so it is optional. */
+        if (isExpectedIn(game, valueOf(game, slot), slot.routine) || std::string_view(slot.name) == "sound") {
+            matched++;
+        }
+    }
     const auto total = static_cast<int32_t>(std::size(knownSlots));
     const auto pad = game.process.read<uint64_t>(game.address(addresses::padSlot));
     const bool isPadGood = pad && isImportLoaded(*pad, game.base, game.address(addresses::padStub));
