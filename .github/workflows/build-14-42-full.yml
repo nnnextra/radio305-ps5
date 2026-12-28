@@ -3489,7 +3489,7 @@ jobs:
              // sink-thread state
              uint64_t block_ = 0, old_ = 0;
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
-          index 916634a..f38381e 100644
+          index 916634a..aaef804 100644
           --- a/src/source/soloist_link.cpp
           +++ b/src/source/soloist_link.cpp
           @@ -34,6 +34,15 @@ using net::rnd32;
@@ -3532,7 +3532,7 @@ jobs:
                const std::string key = uri + "\n" + title + "\n" + artists;
                if (!title.empty() && key != lastKey_) {
                  lastKey_ = key;
-          +      writePhoneCoverFile({});
+          +      if (cover != lastCover_) writePhoneCoverFile({});
                  logf("soloist: now playing: %s - %s", artists.c_str(), title.c_str());
                  NowPlaying np{title, artists, album, cover, uri, 0};
                  for (auto* s : meta_) s->onNowPlaying(np);
