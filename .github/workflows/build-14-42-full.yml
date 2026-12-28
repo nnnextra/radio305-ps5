@@ -3404,7 +3404,7 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 6e4d36d..f465ba6 100644
+          index 6e4d36d..da80367 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -10,6 +10,7 @@
@@ -3446,7 +3446,25 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -836,7 +854,22 @@ void NativeSink::step(double now) {
+          @@ -816,7 +834,7 @@ void NativeSink::step(double now) {
+               }
+             }
+             uint32_t queued = w_ - rpos;
+          -  if (queued > kRingFrames) {
+          +  if (queued > kRingFrames && !(offAir_ && phoneMode_)) {
+               offAir_ = false, lastRposT_ = now;
+               w_ = rpos;
+               mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+          @@ -827,7 +845,7 @@ void NativeSink::step(double now) {
+             if (rpos != lastRpos_) {
+               if (offAir_) logf("native: back on air");
+               lastRpos_ = rpos, lastRposT_ = now, offAir_ = false;
+          -  } else if (!offAir_ && queued >= kHighWater / 2 && now - lastRposT_ > 1.5) {
+          +  } else if (!offAir_ && queued >= kHighWater / 2 && now - lastRposT_ > (phoneMode_ ? 0.3 : 1.5)) {
+               offAir_ = true, drainT_ = now;
+               logf("native: off air (station not playing), stream keeps running");
+             } else if (queued < kHighWater / 2) {
+          @@ -836,7 +854,31 @@ void NativeSink::step(double now) {
              if (offAir_) {
                const size_t frames = std::min<size_t>(size_t((now - drainT_) * 48000.0), scratch_.size() / 2);
                drainT_ = now;
@@ -3454,23 +3472,32 @@ jobs:
           +    if (frames) {
           +      const size_t got = pipe_->pullAvailable(scratch_.data(), frames);
           +      if (got) {
-          +        // Keep the latest audio primed in our ring so a newly started emitter (e.g. the
-          +        // phone's portable radio) begins playing at once instead of stalling on an empty ring.
-          +        const uint32_t q = w_ - rpos;
-          +        if (q + got > kHighWater / 2) {
-          +          w_ = rpos;
-          +          mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
-          +        }
-          +        if (!writeFrames(scratch_.data(), uint32_t(got))) {
-          +          logf("native: ring write failed");
-          +          block_ = 0;
+          +        if (phoneMode_) {
+          +          // The phone's own audio port reads this ring continuously at its own pace; keep writing
+          +          // real-time audio and let the ring wrap instead of rewinding the write position.
+          +          if (!writeFrames(scratch_.data(), uint32_t(got))) {
+          +            logf("native: ring write failed");
+          +            block_ = 0;
+          +          }
+          +        } else {
+          +          // Keep the latest audio primed in our ring so a newly started emitter (e.g. the
+          +          // phone's portable radio) begins playing at once instead of stalling on an empty ring.
+          +          const uint32_t q = w_ - rpos;
+          +          if (q + got > kHighWater / 2) {
+          +            w_ = rpos;
+          +            mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+          +          }
+          +          if (!writeFrames(scratch_.data(), uint32_t(got))) {
+          +            logf("native: ring write failed");
+          +            block_ = 0;
+          +          }
           +        }
           +      }
           +    }
                return;
              }
              // After a starve (first play, skip, resume), build a small lead before feeding the game ring;
-          @@ -852,7 +885,7 @@ void NativeSink::step(double now) {
+          @@ -852,7 +894,7 @@ void NativeSink::step(double now) {
              }
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
