@@ -673,6 +673,21 @@ std::string PhoneCatalog::playlistTitle(const std::string &id) const {
     return legacy ? *legacy : std::string();
 }
 
+std::string PhoneCatalog::detailCover(const std::string &type, const std::string &id) const {
+    if (id.empty()) {
+        return {};
+    }
+    const auto text = readFile(("/data/radio305/phone_details/" + type + "_" + id + "_cover.txt").c_str());
+    if (!text) {
+        return {};
+    }
+    std::string key = *text;
+    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) {
+        key.pop_back();
+    }
+    return key;
+}
+
 void PhoneCatalog::buildRecent() {
     std::vector<Item> items;
     std::set<std::string> seen;
@@ -693,6 +708,10 @@ void PhoneCatalog::buildRecent() {
             }
             item.subtitle = "Playlist";
             item.artId = c.artId;
+            const std::string cover = detailCover("playlist", c.id);
+            if (!cover.empty()) {
+                item.artId = cover;
+            }
             add(std::move(item));
         } else if (c.type == "spotify:album") {
             auto al = albums_.find(c.uri);
@@ -703,6 +722,10 @@ void PhoneCatalog::buildRecent() {
                 item.title = al->second.title;
                 item.subtitle = al->second.artist.empty() ? "Album" : al->second.artist + " · Album";
                 item.artId = al->second.artId;
+                const std::string cover = detailCover("album", c.uri.substr(14));
+                if (!cover.empty()) {
+                    item.artId = cover;
+                }
                 add(std::move(item));
             }
         }
@@ -722,6 +745,10 @@ void PhoneCatalog::buildRecent() {
         item.title = al->second.title;
         item.subtitle = al->second.artist.empty() ? "Album" : al->second.artist + " · Album";
         item.artId = al->second.artId;
+        const std::string cover = detailCover("album", al->second.uri.substr(14));
+        if (!cover.empty()) {
+            item.artId = cover;
+        }
         add(std::move(item));
         if (items.size() >= ol::phoneRecentMax) {
             break;
@@ -818,7 +845,8 @@ void PhoneCatalog::updateRequests(const std::vector<std::string> &artIds) {
             if (id.empty() || !seen.insert("P" + id).second) {
                 return;
             }
-            if (!readFile(("/data/radio305/phone_details/playlist_" + id + ".txt").c_str())) {
+            if (!readFile(("/data/radio305/phone_details/playlist_" + id + ".txt").c_str()) ||
+                !readFile(("/data/radio305/phone_details/playlist_" + id + "_cover.txt").c_str())) {
                 text += "P " + id + "\n";
             }
         } else if (uri.rfind("spotify:album:", 0) == 0) {
@@ -826,7 +854,8 @@ void PhoneCatalog::updateRequests(const std::vector<std::string> &artIds) {
             if (id.empty() || !seen.insert("A" + id).second) {
                 return;
             }
-            if (!readFile(("/data/radio305/phone_details/album_" + id + ".txt").c_str())) {
+            if (!readFile(("/data/radio305/phone_details/album_" + id + ".txt").c_str()) ||
+                !readFile(("/data/radio305/phone_details/album_" + id + "_cover.txt").c_str())) {
                 text += "A " + id + "\n";
             }
         }
@@ -926,6 +955,12 @@ void PhoneCatalog::buildDetail() {
         if (detail_.subtitle.empty()) {
             detail_.subtitle = "Album";
         }
+        {
+            const std::string cover = detailCover("album", id);
+            if (!cover.empty()) {
+                detail_.artId = cover;
+            }
+        }
         detail_.tracks = std::move(fileTracks);
         if (detail_.tracks.empty()) {
             std::vector<const Track *> list;
@@ -971,6 +1006,12 @@ void PhoneCatalog::buildDetail() {
             detail_.title = "Playlist";
         }
         detail_.subtitle = "Playlist";
+        {
+            const std::string cover = detailCover("playlist", id);
+            if (!cover.empty()) {
+                detail_.artId = cover;
+            }
+        }
         for (const Context &c : contexts_) {
             if (c.uri == detailUri_ && !c.artId.empty()) {
                 detail_.artId = c.artId;

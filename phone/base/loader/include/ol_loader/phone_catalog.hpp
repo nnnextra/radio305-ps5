@@ -54,6 +54,7 @@ class PhoneCatalog {
     void publish(const std::vector<Item> &recent, const std::vector<Item> &results);
     void publishDetail();
     std::string playlistTitle(const std::string &id) const;
+    std::string detailCover(const std::string &type, const std::string &id) const;
     void updateRequests(const std::vector<std::string> &artIds);
     void pollOnlineSearch();
 
