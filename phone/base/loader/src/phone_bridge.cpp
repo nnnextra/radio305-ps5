@@ -473,6 +473,13 @@ void PhoneBridge::pollCommands() {
         catalog_.requestSearch(query);
         break;
     }
+    case PhoneControl::Command::OpenDetail: {
+        char uri[sizeof control->text + 1] = {};
+        std::memcpy(uri, control->text, sizeof control->text);
+        log("phone: open detail ", uri);
+        catalog_.requestDetail(uri);
+        break;
+    }
     case PhoneControl::Command::None:
         log("phone: command none");
         break;
@@ -512,6 +519,7 @@ void PhoneBridge::handle(const std::string &text) {
     }
     if (type == "error" && message.contains("message") && message["message"].is_string()) {
         copyField(state_.message, sizeof state_.message, message["message"].get<std::string>());
+        log("phone: soloist error: ", message["message"].get<std::string>());
     }
 
     const json &state = message.contains("state") && message["state"].is_object() ? message["state"] : message;

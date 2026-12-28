@@ -12,12 +12,16 @@
 #include <set>
 #include <string_view>
 
+#include <nlohmann/json.hpp>
+
 #include "ol_loader/files.hpp"
 #include "ol_loader/log.hpp"
 
 namespace ol::loader {
 
 namespace {
+
+using json = nlohmann::json;
 
 constexpr const char *kUsersRoot = "/data/soloist/data/cache/Users";
 constexpr const char *kCoversDir = "/data/radio305/phone_covers";
@@ -539,6 +543,10 @@ void PhoneCatalog::loadCatalog() {
                     }
                     return true;
                 });
+            } else if (f.num == 5 && f.wire == 0) {
+                track.number = static_cast<uint32_t>(f.v);
+            } else if (f.num == 6 && f.wire == 0) {
+                track.disc = static_cast<uint32_t>(f.v);
             } else if (f.num == 36 && f.wire == 2) {
                 track.uri.assign(f.bytes);
             }
@@ -622,10 +630,12 @@ void PhoneCatalog::loadHistory() {
         return a.order < b.order;
     });
     historyTrackUris_.clear();
+    historyEntries_.clear();
     contexts_.clear();
     std::set<std::string> seenCtx;
     for (const Entry &e : entries) {
         historyTrackUris_.push_back(e.trackUri);
+        historyEntries_.push_back({e.trackUri, e.contextUri});
         if (e.contextUri.empty() || !seenCtx.insert(e.contextUri).second) {
             continue;
         }
@@ -658,8 +668,19 @@ std::string PhoneCatalog::playlistTitle(const std::string &id) const {
     if (id.empty()) {
         return {};
     }
-    const auto text = readFile(("/data/radio305/phone_titles/" + id + ".txt").c_str());
-    return text ? *text : std::string();
+    const auto text = readFile(("/data/radio305/phone_details/playlist_" + id + ".txt").c_str());
+    if (text) {
+        const size_t end = text->find('\n');
+        std::string title = end == std::string::npos ? *text : text->substr(0, end);
+        if (!title.empty() && title.back() == '\r') {
+            title.pop_back();
+        }
+        if (!title.empty()) {
+            return title;
+        }
+    }
+    const auto legacy = readFile(("/data/radio305/phone_titles/" + id + ".txt").c_str());
+    return legacy ? *legacy : std::string();
 }
 
 void PhoneCatalog::buildRecent() {
@@ -793,7 +814,7 @@ void PhoneCatalog::buildResults() {
     }
 }
 
-void PhoneCatalog::updateRequests(const std::vector<std::string> &artIds, const std::vector<Context> &contexts) {
+void PhoneCatalog::updateRequests(const std::vector<std::string> &artIds) {
     std::string text;
     std::set<std::string> seen;
     for (const std::string &id : artIds) {
@@ -801,17 +822,244 @@ void PhoneCatalog::updateRequests(const std::vector<std::string> &artIds, const 
             text += "C " + id + "\n";
         }
     }
-    for (const Context &c : contexts) {
-        if (c.type == "spotify:playlist" && !c.id.empty() && seen.insert("T" + c.id).second) {
-            if (playlistTitle(c.id).empty()) {
-                text += "T " + c.id + "\n";
+    const auto addDetail = [&](const std::string &uri) {
+        if (uri.rfind("spotify:playlist:", 0) == 0) {
+            const std::string id = uri.substr(17);
+            if (id.empty() || !seen.insert("P" + id).second) {
+                return;
+            }
+            if (!readFile(("/data/radio305/phone_details/playlist_" + id + ".txt").c_str())) {
+                text += "P " + id + "\n";
+            }
+        } else if (uri.rfind("spotify:album:", 0) == 0) {
+            const std::string id = uri.substr(14);
+            if (id.empty() || !seen.insert("A" + id).second) {
+                return;
+            }
+            if (!readFile(("/data/radio305/phone_details/album_" + id + ".txt").c_str())) {
+                text += "A " + id + "\n";
             }
         }
+    };
+    for (const Context &c : contexts_) {
+        addDetail(c.uri);
+    }
+    for (const Item &it : recent_) {
+        if (it.kind != 0) {
+            addDetail(it.uri);
+        }
+    }
+    if (!detailUri_.empty()) {
+        addDetail(detailUri_);
     }
     if (text != lastRequests_) {
         lastRequests_ = text;
         static_cast<void>(replaceFile(kRequestFile, text));
     }
+}
+
+void PhoneCatalog::buildDetail() {
+    detail_ = {};
+    if (detailUri_.empty()) {
+        return;
+    }
+    bool albumType = false;
+    std::string id;
+    if (detailUri_.rfind("spotify:album:", 0) == 0) {
+        albumType = true;
+        id = detailUri_.substr(14);
+    } else if (detailUri_.rfind("spotify:playlist:", 0) == 0) {
+        id = detailUri_.substr(17);
+    } else {
+        return;
+    }
+    if (id.empty()) {
+        return;
+    }
+    std::string fileTitle;
+    std::vector<Item> fileTracks;
+    const auto raw = readFile(((albumType ? "/data/radio305/phone_details/album_" : "/data/radio305/phone_details/playlist_") + id + ".txt").c_str());
+    if (raw) {
+        bool first = true;
+        size_t p = 0;
+        while (p < raw->size() && fileTracks.size() < static_cast<size_t>(ol::PhoneDetail::trackMax)) {
+            size_t e = raw->find('\n', p);
+            if (e == std::string::npos) {
+                e = raw->size();
+            }
+            std::string line = raw->substr(p, e - p);
+            p = e + 1;
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            if (first) {
+                fileTitle = line;
+                first = false;
+                continue;
+            }
+            const size_t t1 = line.find('\t');
+            const size_t t2 = t1 == std::string::npos ? std::string::npos : line.find('\t', t1 + 1);
+            if (t1 == std::string::npos) {
+                continue;
+            }
+            Item track;
+            track.kind = 0;
+            track.uri = line.substr(0, t1);
+            track.title = line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1);
+            track.subtitle = t2 == std::string::npos ? std::string() : line.substr(t2 + 1);
+            if (!track.uri.empty() && !track.title.empty()) {
+                fileTracks.push_back(std::move(track));
+            }
+        }
+    }
+    detail_.uri = detailUri_;
+    if (albumType) {
+        auto al = albums_.find(detailUri_);
+        if (al != albums_.end()) {
+            detail_.title = al->second.title;
+            detail_.subtitle = al->second.artist.empty() ? "Album" : al->second.artist + " · Album";
+            detail_.artId = al->second.artId;
+        } else {
+            auto ex = extraItems_.find(detailUri_);
+            if (ex != extraItems_.end()) {
+                detail_.title = ex->second.title;
+                detail_.subtitle = ex->second.subtitle;
+                detail_.artId = ex->second.artId;
+            }
+        }
+        if (detail_.title.empty()) {
+            detail_.title = fileTitle.empty() ? "Album" : fileTitle;
+        }
+        if (detail_.subtitle.empty()) {
+            detail_.subtitle = "Album";
+        }
+        detail_.tracks = std::move(fileTracks);
+        if (detail_.tracks.empty()) {
+            std::vector<const Track *> list;
+            for (const auto &[uri, tr] : tracks_) {
+                if (tr.albumUri == detailUri_) {
+                    list.push_back(&tr);
+                }
+            }
+            std::sort(list.begin(), list.end(), [](const Track *a, const Track *b) {
+                if (a->disc != b->disc) {
+                    return a->disc < b->disc;
+                }
+                if (a->number != b->number) {
+                    return a->number < b->number;
+                }
+                return a->title < b->title;
+            });
+            for (const Track *tr : list) {
+                if (detail_.tracks.size() >= static_cast<size_t>(ol::PhoneDetail::trackMax)) {
+                    break;
+                }
+                Item track;
+                track.kind = 0;
+                track.uri = tr->uri;
+                track.title = tr->title;
+                track.subtitle = tr->artist;
+                detail_.tracks.push_back(std::move(track));
+            }
+        }
+    } else {
+        auto ex = extraItems_.find(detailUri_);
+        if (ex != extraItems_.end()) {
+            detail_.title = ex->second.title;
+            detail_.artId = ex->second.artId;
+        }
+        if (!fileTitle.empty()) {
+            detail_.title = fileTitle;
+        }
+        if (detail_.title.empty()) {
+            detail_.title = playlistTitle(id);
+        }
+        if (detail_.title.empty()) {
+            detail_.title = "Playlist";
+        }
+        detail_.subtitle = "Playlist";
+        for (const Context &c : contexts_) {
+            if (c.uri == detailUri_ && !c.artId.empty()) {
+                detail_.artId = c.artId;
+                break;
+            }
+        }
+        if (detail_.artId.empty()) {
+            for (const HistoryEntry &h : historyEntries_) {
+                if (h.contextUri != detailUri_) {
+                    continue;
+                }
+                auto tr = tracks_.find(h.trackUri);
+                if (tr != tracks_.end() && !tr->second.artId.empty()) {
+                    detail_.artId = tr->second.artId;
+                    break;
+                }
+            }
+        }
+        detail_.tracks = std::move(fileTracks);
+        if (detail_.tracks.empty()) {
+            std::set<std::string> added;
+            for (const HistoryEntry &h : historyEntries_) {
+                if (h.contextUri != detailUri_ || !added.insert(h.trackUri).second) {
+                    continue;
+                }
+                auto tr = tracks_.find(h.trackUri);
+                if (tr == tracks_.end()) {
+                    continue;
+                }
+                Item track;
+                track.kind = 0;
+                track.uri = tr->second.uri;
+                track.title = tr->second.title;
+                track.subtitle = tr->second.artist;
+                detail_.tracks.push_back(std::move(track));
+                if (detail_.tracks.size() >= static_cast<size_t>(ol::PhoneDetail::trackMax)) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void PhoneCatalog::pollOnlineSearch() {
+    if (query_.empty()) {
+        return;
+    }
+    const auto raw = readFile("/data/radio305/phone_search.json");
+    if (!raw || *raw == lastOnlineRaw_) {
+        return;
+    }
+    lastOnlineRaw_ = *raw;
+    const json doc = json::parse(*raw, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object() || doc.value("query", std::string()) != query_ ||
+        !doc.contains("results") || !doc["results"].is_array()) {
+        return;
+    }
+    std::vector<Item> online;
+    for (const auto &r : doc["results"]) {
+        if (!r.is_object() || online.size() >= static_cast<size_t>(ol::phoneResultMax)) {
+            continue;
+        }
+        Item item;
+        item.kind = r.value("kind", 0u);
+        item.title = r.value("title", std::string());
+        item.subtitle = r.value("subtitle", std::string());
+        item.uri = r.value("uri", std::string());
+        item.artId = r.value("art", std::string());
+        if (item.title.empty() || item.uri.empty()) {
+            continue;
+        }
+        if (item.kind != 0) {
+            extraItems_[item.uri] = item;
+        }
+        online.push_back(std::move(item));
+    }
+    results_ = std::move(online);
+    onlineQuery_ = query_;
+    log("phone catalog: online search \"", query_, "\": ", static_cast<uint32_t>(results_.size()), " results");
 }
 
 void PhoneCatalog::syncArtAndPublish() {
@@ -827,10 +1075,13 @@ void PhoneCatalog::syncArtAndPublish() {
             artIds.push_back(it.artId);
         }
     }
+    if (!detail_.artId.empty() && seen.insert(detail_.artId).second) {
+        artIds.push_back(detail_.artId);
+    }
     if (artIds.size() > static_cast<size_t>(ol::phoneArtSlots)) {
         artIds.resize(static_cast<size_t>(ol::phoneArtSlots));
     }
-    updateRequests(artIds, contexts_);
+    updateRequests(artIds);
 
     const size_t artBase = offsetof(ol::PhoneBox, art);
     bool changed = false;
@@ -867,6 +1118,39 @@ void PhoneCatalog::syncArtAndPublish() {
         ++publishedGen_;
     }
     publish(recent_, results_);
+    publishDetail();
+}
+
+void PhoneCatalog::publishDetail() {
+    ol::PhoneDetail out{};
+    std::unordered_map<std::string, uint32_t> slotFor;
+    for (size_t i = 0; i < static_cast<size_t>(ol::phoneArtSlots); ++i) {
+        if (slotLoaded_[i] && !slotArt_[i].empty()) {
+            slotFor.emplace(slotArt_[i], static_cast<uint32_t>(i));
+        }
+    }
+    const auto it = slotFor.find(detail_.artId);
+    out.artSlot = it == slotFor.end() ? 0xffffffffu : it->second;
+    out.trackCount = static_cast<uint32_t>(std::min<size_t>(detail_.tracks.size(), ol::PhoneDetail::trackMax));
+    copyText(out.title, sizeof out.title, trimTo(detail_.title, 54));
+    copyText(out.subtitle, sizeof out.subtitle, trimTo(detail_.subtitle, 54));
+    copyText(out.uri, sizeof out.uri, trimTo(detail_.uri, 60));
+    for (uint32_t i = 0; i < out.trackCount; ++i) {
+        const Item &in = detail_.tracks[i];
+        out.tracks[i].kind = 0;
+        out.tracks[i].artSlot = 0xffffffffu;
+        copyText(out.tracks[i].title, sizeof out.tracks[i].title, trimTo(in.title, 54));
+        copyText(out.tracks[i].subtitle, sizeof out.tracks[i].subtitle, trimTo(in.subtitle, 54));
+        copyText(out.tracks[i].uri, sizeof out.tracks[i].uri, trimTo(in.uri, 60));
+    }
+    const uint32_t odd = detailSeq_ + 1;
+    const uint32_t even = detailSeq_ + 2;
+    out.seq = odd;
+    const uint64_t base = phone_ + offsetof(ol::PhoneBox, detail);
+    static_cast<void>(process_.write(base, Bytes{reinterpret_cast<const uint8_t *>(&out), sizeof out}));
+    static_cast<void>(process_.write(base + offsetof(ol::PhoneDetail, seq),
+                                     Bytes{reinterpret_cast<const uint8_t *>(&even), sizeof even}));
+    detailSeq_ = even;
 }
 
 void PhoneCatalog::publish(const std::vector<Item> &recent, const std::vector<Item> &results) {
@@ -894,7 +1178,10 @@ void PhoneCatalog::publish(const std::vector<Item> &recent, const std::vector<It
         fillItem(lib.results[i], results[i]);
     }
     copyText(lib.query, sizeof lib.query, trimTo(query_, 58));
-    lib.searching = 0;
+    lib.searching = (!query_.empty() && onlineQuery_ != query_ && searchRequestMs_ != 0 &&
+                     nowMs() - searchRequestMs_ < 6000)
+                        ? 1
+                        : 0;
     const uint32_t odd = librarySeq_ + 1;
     const uint32_t even = librarySeq_ + 2;
     lib.seq = odd;
@@ -913,6 +1200,20 @@ void PhoneCatalog::requestSearch(const char *query) {
     }
     buildRecent();
     buildResults();
+    onlineQuery_.clear();
+    lastOnlineRaw_.clear();
+    searchRequestMs_ = nowMs();
+    static_cast<void>(replaceFile("/data/radio305/phone_search_query.txt", query_));
+    syncArtAndPublish();
+}
+
+void PhoneCatalog::requestDetail(const char *uri) {
+    detailUri_ = uri ? uri : "";
+    if (!loaded_) {
+        loadCatalog();
+        loadHistory();
+    }
+    buildDetail();
     syncArtAndPublish();
 }
 
@@ -933,7 +1234,13 @@ void PhoneCatalog::poll() {
         lastHistoryMs_ = now;
         loadHistory();
         buildRecent();
-        buildResults();
+        if (onlineQuery_ != query_) {
+            buildResults();
+        }
+    }
+    pollOnlineSearch();
+    if (!detailUri_.empty()) {
+        buildDetail();
     }
     syncArtAndPublish();
 }

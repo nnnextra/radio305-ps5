@@ -41,6 +41,7 @@ struct PhoneControl {
         SeekRelative = 7,
         PlayUri = 8,
         Search = 9,
+        OpenDetail = 10,
     };
 
     uint32_t command;
@@ -74,8 +75,8 @@ struct PhoneItem {
 };
 
 inline constexpr int32_t phoneRecentMax = 6;
-inline constexpr int32_t phoneResultMax = 8;
-inline constexpr int32_t phoneArtSlots = 16;
+inline constexpr int32_t phoneResultMax = 24;
+inline constexpr int32_t phoneArtSlots = 32;
 inline constexpr int32_t phoneArtSize = 128;
 
 struct PhoneLibrary {
@@ -98,6 +99,18 @@ struct PhoneArt {
     PhoneArtSlot slots[phoneArtSlots];
 };
 
+/* An album or playlist opened from Library/Search: its tracks can be picked one by one. */
+struct PhoneDetail {
+    static constexpr int32_t trackMax = 32;
+    uint32_t seq; /* odd while the loader writes it; even when stable */
+    uint32_t artSlot;
+    uint32_t trackCount;
+    char title[64];
+    char subtitle[64];
+    char uri[64];
+    PhoneItem tracks[trackMax];
+};
+
 struct PhoneBox {
     PhoneState state;
     PhoneControl control;
@@ -105,6 +118,7 @@ struct PhoneBox {
     PhoneCover cover;
     PhoneArt art;
     PhoneLibrary library;
+    PhoneDetail detail;
 };
 
 /*

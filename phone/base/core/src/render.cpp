@@ -1034,18 +1034,29 @@ class PhoneObjects {
             cardImage_[i].hide();
             cardLayer_[i].setVisible(false);
             cardLayer_[i].mask().setVisible(false);
+            detailNum_[i].setVisible(false);
+            detailTitle_[i].setVisible(false);
+            detailSub_[i].setVisible(false);
         }
+        detailSubtitle_.setVisible(false);
+        detailImage_.hide();
+        detailLayer_.setVisible(false);
+        detailLayer_.mask().setVisible(false);
     }
 
     void drawApp(const PhoneView &phone) {
         hideAll();
         const int32_t page = phoneAppPage();
-        PhoneLibrary library = {};
-        static_cast<void>(readPhoneLibrary(library));
+        static PhoneLibrary library;
+        if (!readPhoneLibrary(library)) {
+            library = PhoneLibrary{};
+        }
         if (page == 1) {
             drawSearch(phone, library);
         } else if (page == 2) {
             drawLibrary(phone, library);
+        } else if (page == 3) {
+            drawDetail(phone, library);
         } else {
             drawHome(phone, library);
         }
@@ -1361,6 +1372,7 @@ class PhoneObjects {
         const bool hasQuery = library.query[0] != '\0';
         const int32_t listCount = hasQuery ? static_cast<int32_t>(library.resultCount)
                                           : static_cast<int32_t>(library.recentCount);
+        bool resultLoaded[5] = {};
         if (index < 0) {
             index = 0;
         }
@@ -1377,8 +1389,10 @@ class PhoneObjects {
         }
         const float listTop = row == 0 ? 242.0F : 250.0F;
         if (listCount == 0) {
-            const char *emptyTitle = hasQuery ? "No results found" : "Search Spotify";
-            const char *emptySub = hasQuery ? "Try another artist, song or album" : "Find songs, albums and playlists";
+            const bool busy = hasQuery && library.searching != 0;
+            const char *emptyTitle = hasQuery ? (busy ? "Searching..." : "No results found") : "Search Spotify";
+            const char *emptySub = hasQuery ? (busy ? "Looking through Spotify" : "Try another artist, song or album")
+                                            : "Find songs, albums and playlists";
             placePhoneText(searchEmptyTitle_, {.x = 40.0F, .y = 338.0F, .width = 432.0F, .height = 38.0F}, "$font14",
                            23, "FFFFFF", emptyTitle, true, "center");
             placePhoneText(searchEmptySub_, {.x = 40.0F, .y = 382.0F, .width = 432.0F, .height = 28.0F}, "$font15", 14,
@@ -1419,11 +1433,12 @@ class PhoneObjects {
                     const uint32_t seq = phoneArtSeq(item.artSlot);
                     if (seq != 0) {
                         const NumberedUrl url("img://0/", static_cast<int32_t>(urls::phoneArtBase + item.artSlot));
-                        resultImage_[i].show(url.text(), seq);
+                        resultImage_[i].show(url.text(), (seq << 6) | (item.artSlot & 63u));
                         resultImage_[i].poll();
                         if (resultImage_[i].isLoaded()) {
                             resultImage_[i].place(artBox);
                             loaded = true;
+                            resultLoaded[i] = true;
                         }
                     }
                 }
@@ -1446,7 +1461,7 @@ class PhoneObjects {
 
         static_cast<void>(root_.addChild(appCanvas_));
         for (int32_t i = 0; i < 5; i++) {
-            if (resultImage_[i].isLoaded()) {
+            if (resultLoaded[i]) {
                 static_cast<void>(root_.addChild(resultImage_[i].object()));
             }
         }
@@ -1477,6 +1492,7 @@ class PhoneObjects {
         if (index >= count && count > 0) {
             index = count - 1;
         }
+        bool cardLoaded[6] = {};
         if (count == 0) {
             placePhoneText(searchEmptyTitle_, {.x = 40.0F, .y = 338.0F, .width = 432.0F, .height = 38.0F}, "$font14",
                            23, "FFFFFF", "Your library is empty", true, "center");
@@ -1512,7 +1528,7 @@ class PhoneObjects {
                     const uint32_t seq = phoneArtSeq(item.artSlot);
                     if (seq != 0) {
                         const NumberedUrl url("img://0/", static_cast<int32_t>(urls::phoneArtBase + item.artSlot));
-                        cardImage_[i].show(url.text(), seq);
+                        cardImage_[i].show(url.text(), (seq << 6) | (item.artSlot & 63u));
                         cardImage_[i].poll();
                         if (cardImage_[i].isLoaded()) {
                             cardLayer_[i].mask().clear();
@@ -1522,6 +1538,7 @@ class PhoneObjects {
                             cardLayer_[i].setVisible(true);
                             cardImage_[i].place({.x = x, .y = y, .width = artSize, .height = artSize});
                             loaded = true;
+                            cardLoaded[i] = true;
                         }
                     }
                 }
@@ -1545,7 +1562,7 @@ class PhoneObjects {
 
         static_cast<void>(root_.addChild(appCanvas_));
         for (int32_t i = 0; i < 6; i++) {
-            if (cardLayer_[i].mask().number("visible") > 0.0 && cardImage_[i].isLoaded()) {
+            if (cardLoaded[i]) {
                 static_cast<void>(root_.addChild(cardLayer_[i].mask()));
                 static_cast<void>(root_.addChild(cardLayer_[i]));
             }
@@ -1561,6 +1578,128 @@ class PhoneObjects {
         addNavAndChrome();
     }
 
+    void drawDetail(const PhoneView &phone, const PhoneLibrary &library) {
+        (void)library;
+        const int32_t row = phoneFocusRow();
+        int32_t index = phoneFocusIndex();
+        const int32_t navPage = phoneNavPage();
+        static PhoneDetail detail;
+        if (!readPhoneDetail(detail)) {
+            detail = PhoneDetail{};
+        }
+        drawBackground();
+        drawTopBar(phone);
+
+        const int32_t count = static_cast<int32_t>(detail.trackCount);
+        if (index < 0) {
+            index = 0;
+        }
+        if (index >= count && count > 0) {
+            index = count - 1;
+        }
+        const float artSize = 132.0F;
+        const Box artBox = {.x = 44.0F, .y = 98.0F, .width = artSize, .height = artSize};
+        appCanvas_.drawRound({.x = 44.0F, .y = 98.0F, .width = artSize, .height = artSize}, 11.0F, 0x18251F, 1.0);
+        bool detailLoaded = false;
+        if (detail.artSlot < static_cast<uint32_t>(phoneArtSlots)) {
+            const uint32_t seq = phoneArtSeq(detail.artSlot);
+            if (seq != 0) {
+                const NumberedUrl url("img://0/", static_cast<int32_t>(urls::phoneArtBase + detail.artSlot));
+                detailImage_.show(url.text(), (seq << 6) | (detail.artSlot & 63u));
+                detailImage_.poll();
+                if (detailImage_.isLoaded()) {
+                    detailLayer_.mask().clear();
+                    detailLayer_.mask().drawRound(artBox, 11.0F, 0xFFFFFF, 1.0);
+                    detailLayer_.mask().setVisible(true);
+                    detailLayer_.setVisible(true);
+                    detailImage_.place(artBox);
+                    detailLoaded = true;
+                }
+            }
+        }
+        if (!detailLoaded) {
+            detailImage_.hide();
+            detailLayer_.setVisible(false);
+            detailLayer_.mask().setVisible(false);
+        }
+        const char *title = detail.title[0] ? detail.title : "Album";
+        size_t titleLen = 0;
+        while (title[titleLen] && titleLen < 60) {
+            titleLen++;
+        }
+        const int32_t titleSize = titleLen <= 22 ? 24 : (titleLen <= 34 ? 20 : 17);
+        placePhoneText(pageTitle_, {.x = 194.0F, .y = 112.0F, .width = 274.0F, .height = 62.0F}, "$font14", titleSize,
+                       "FFFFFF", title, true, "left");
+        placePhoneText(detailSubtitle_, {.x = 194.0F, .y = 156.0F, .width = 274.0F, .height = 24.0F}, "$font15", 13,
+                       "9AA49E", detail.subtitle[0] ? detail.subtitle : "Album", false, "left");
+
+        if (count == 0) {
+            placePhoneText(searchEmptyTitle_, {.x = 40.0F, .y = 320.0F, .width = 432.0F, .height = 38.0F}, "$font14",
+                           22, "FFFFFF", detail.uri[0] ? "Loading tracks..." : "Nothing to show", true, "center");
+            placePhoneText(searchEmptySub_, {.x = 40.0F, .y = 362.0F, .width = 432.0F, .height = 28.0F}, "$font15", 14,
+                           "8F9893", "Fetching the track list", false, "center");
+        } else {
+            int32_t first = 0;
+            if (row == 0 && index >= 6) {
+                first = index - 5;
+            }
+            const int32_t maxFirst = count > 6 ? count - 6 : 0;
+            if (first > maxFirst) {
+                first = maxFirst;
+            }
+            for (int32_t i = 0; i < 6; i++) {
+                const int32_t itemIndex = first + i;
+                if (itemIndex >= count) {
+                    detailNum_[i].setVisible(false);
+                    detailTitle_[i].setVisible(false);
+                    detailSub_[i].setVisible(false);
+                    continue;
+                }
+                const PhoneItem &item = detail.tracks[itemIndex];
+                const float y = 248.0F + static_cast<float>(i) * 92.0F;
+                const bool focused = row == 0 && index == itemIndex;
+                if (focused) {
+                    appCanvas_.drawRound({.x = 28.0F, .y = y - 2.0F, .width = 456.0F, .height = 82.0F}, 18.0F, green, 1.0);
+                    appCanvas_.drawRound({.x = 30.0F, .y = y, .width = 452.0F, .height = 78.0F}, 16.0F, 0x1A2820, 1.0);
+                } else {
+                    appCanvas_.drawRound({.x = 30.0F, .y = y, .width = 452.0F, .height = 78.0F}, 16.0F, 0x111A15, 1.0);
+                    appCanvas_.drawRound({.x = 30.0F, .y = y - 1.0F, .width = 452.0F, .height = 1.0F}, 0.0F, 0x23322A,
+                                         0.8);
+                }
+                char number[12];
+                TextWriter numOut(number);
+                numOut.append(itemIndex + 1);
+                placePhoneText(detailNum_[i], {.x = 46.0F, .y = y + 15.0F, .width = 30.0F, .height = 24.0F}, "$font15", 13,
+                               focused ? "1ED760" : "8F9893", number, false, "left");
+                placePhoneText(detailTitle_[i], {.x = 86.0F, .y = y + 11.0F, .width = 370.0F, .height = 28.0F},
+                               "$font15", 16, "FFFFFF", item.title, true, "left");
+                placePhoneText(detailSub_[i], {.x = 86.0F, .y = y + 40.0F, .width = 370.0F, .height = 22.0F},
+                               "$font15", 13, "AEB7B2", item.subtitle, false, "left");
+            }
+        }
+        const char *hint = row == 2 ? "Left / Right  Tab     Cross  Open     Circle  Back"
+                                    : "Up/Down Select   Cross Play Track   Down Nav   Circle Back";
+        placePhoneText(appHint_, {.x = 10.0F, .y = 896.0F, .width = 492.0F, .height = 26.0F}, "$font15", 10,
+                       "7C8882", hint, false, "center");
+        drawBottomNav(navPage, row, phoneFocusIndex());
+
+        static_cast<void>(root_.addChild(appCanvas_));
+        if (detailLoaded) {
+            static_cast<void>(root_.addChild(detailLayer_.mask()));
+            static_cast<void>(root_.addChild(detailLayer_));
+        }
+        static_cast<void>(root_.addChild(pageTitle_));
+        static_cast<void>(root_.addChild(detailSubtitle_));
+        static_cast<void>(root_.addChild(searchEmptyTitle_));
+        static_cast<void>(root_.addChild(searchEmptySub_));
+        for (int32_t i = 0; i < 6; i++) {
+            static_cast<void>(root_.addChild(detailNum_[i]));
+            static_cast<void>(root_.addChild(detailTitle_[i]));
+            static_cast<void>(root_.addChild(detailSub_[i]));
+        }
+        addNavAndChrome();
+    }
+
     bool build() {
         if (!root_.openRoot() || !appCanvas_.create(root_) || !tileCanvas_.create(root_) ||
             !coverLayer_.create(root_) || !cover_.create(coverLayer_) || !appBackground_.create() ||
@@ -1569,7 +1708,8 @@ class PhoneObjects {
             !appDuration_.createPlain(root_) || !appHint_.createPlain(root_) || !navHome_.createPlain(root_) ||
             !navSearch_.createPlain(root_) || !navLibrary_.createPlain(root_) || !tileLabel_.createPlain(root_) ||
             !pageTitle_.createPlain(root_) || !searchQuery_.createPlain(root_) || !searchSection_.createPlain(root_) ||
-            !searchEmptyTitle_.createPlain(root_) || !searchEmptySub_.createPlain(root_)) {
+            !searchEmptyTitle_.createPlain(root_) || !searchEmptySub_.createPlain(root_) ||
+            !detailSubtitle_.createPlain(root_) || !detailLayer_.create(root_) || !detailImage_.create(detailLayer_)) {
             log("[ol] gfx phone ui failed");
             return false;
         }
@@ -1582,7 +1722,9 @@ class PhoneObjects {
         }
         for (int32_t i = 0; i < 6; i++) {
             if (!cardTitle_[i].createPlain(root_) || !cardSub_[i].createPlain(root_) ||
-                !cardLayer_[i].create(root_) || !cardImage_[i].create(cardLayer_[i])) {
+                !cardLayer_[i].create(root_) || !cardImage_[i].create(cardLayer_[i]) ||
+                !detailNum_[i].createPlain(root_) || !detailTitle_[i].createPlain(root_) ||
+                !detailSub_[i].createPlain(root_)) {
                 log("[ol] gfx phone library ui failed");
                 return false;
             }
@@ -1622,6 +1764,12 @@ class PhoneObjects {
     gfx::Text cardSub_[6];
     gfx::MaskedLayer cardLayer_[6];
     gfx::Image cardImage_[6];
+    gfx::Text detailSubtitle_;
+    gfx::MaskedLayer detailLayer_;
+    gfx::Image detailImage_;
+    gfx::Text detailNum_[6];
+    gfx::Text detailTitle_[6];
+    gfx::Text detailSub_[6];
     bool ready_ = false;
     uint32_t failures_ = 0;
     uint32_t retryAt_ = 0;
@@ -1730,7 +1878,7 @@ void renderMenu(const void *holder) {
             }
             if (appOpen) {
                 phoneObjects.drawApp(phoneView);
-            } else if (home.valid) {
+            } else if (home.valid && !home.stale) {
                 phoneObjects.drawTile(home.newsSelected, home.box);
             } else {
                 phoneObjects.hideAll();

@@ -23,6 +23,9 @@ bool appOpenFlag;
 int32_t focusRow;
 int32_t focusIndex = 2;
 int32_t appPage;
+int32_t detailReturnPage = 2;
+int32_t detailReturnRow;
+int32_t detailReturnIndex;
 
 } // namespace
 
@@ -93,6 +96,7 @@ bool phoneAppOpen() {
 
 void setPhoneAppOpen(bool open) {
     if (open) {
+        __atomic_store_n(&detailReturnPage, 2, __ATOMIC_RELEASE);
         __atomic_store_n(&appPage, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&focusRow, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&focusIndex, 2, __ATOMIC_RELEASE);
@@ -112,6 +116,15 @@ int32_t phoneAppPage() {
     return __atomic_load_n(&appPage, __ATOMIC_ACQUIRE);
 }
 
+int32_t phoneNavPage() {
+    const int32_t page = __atomic_load_n(&appPage, __ATOMIC_ACQUIRE);
+    if (page == 3) {
+        const int32_t back = __atomic_load_n(&detailReturnPage, __ATOMIC_ACQUIRE);
+        return back >= 1 && back <= 2 ? back : 2;
+    }
+    return page >= 0 && page <= 2 ? page : 0;
+}
+
 bool readPhoneLibrary(PhoneLibrary &out) {
     const Host *const active = host();
     if (!active || !active->shared) {
@@ -125,6 +138,26 @@ bool readPhoneLibrary(PhoneLibrary &out) {
         }
         __builtin_memcpy(static_cast<void *>(&out), static_cast<const void *>(&library), sizeof out);
         const uint32_t after = __atomic_load_n(&library.seq, __ATOMIC_ACQUIRE);
+        if (before == after && (after & 1U) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool readPhoneDetail(PhoneDetail &out) {
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return false;
+    }
+    const PhoneDetail &detail = active->shared->phone.detail;
+    for (uint32_t attempt = 0; attempt < 8; attempt++) {
+        const uint32_t before = __atomic_load_n(&detail.seq, __ATOMIC_ACQUIRE);
+        if (before == 0 || (before & 1U) != 0) {
+            continue;
+        }
+        __builtin_memcpy(static_cast<void *>(&out), static_cast<const void *>(&detail), sizeof out);
+        const uint32_t after = __atomic_load_n(&detail.seq, __ATOMIC_ACQUIRE);
         if (before == after && (after & 1U) == 0) {
             return true;
         }
@@ -980,6 +1013,19 @@ void requestPhoneSearch() {
     }
 }
 
+void openPhoneDetail(const char *uri, int32_t returnPage, int32_t returnRow, int32_t returnIndex) {
+    if (!uri || !uri[0]) {
+        return;
+    }
+    requestPhoneTextCommand(PhoneControl::Command::OpenDetail, uri);
+    __atomic_store_n(&detailReturnPage, returnPage, __ATOMIC_RELEASE);
+    __atomic_store_n(&detailReturnRow, returnRow, __ATOMIC_RELEASE);
+    __atomic_store_n(&detailReturnIndex, returnIndex, __ATOMIC_RELEASE);
+    __atomic_store_n(&appPage, 3, __ATOMIC_RELEASE);
+    __atomic_store_n(&focusRow, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&focusIndex, 0, __ATOMIC_RELEASE);
+}
+
 uint32_t phonePadInput(uint32_t held) {
     static uint32_t previousHeld;
     const uint32_t pressed = held & ~previousHeld;
@@ -997,18 +1043,26 @@ uint32_t phonePadInput(uint32_t held) {
         int32_t row = __atomic_load_n(&focusRow, __ATOMIC_RELAXED);
         int32_t index = __atomic_load_n(&focusIndex, __ATOMIC_RELAXED);
         int32_t page = __atomic_load_n(&appPage, __ATOMIC_RELAXED);
-        if (page < 0 || page > 2) {
+        if (page < 0 || page > 3) {
             page = 0;
         }
+        const int32_t navPage = page == 3 ? __atomic_load_n(&detailReturnPage, __ATOMIC_RELAXED) : page;
         uint32_t sound = 0;
         uint32_t haptic = 0;
-        PhoneLibrary lib = {};
-        static_cast<void>(readPhoneLibrary(lib));
+        static PhoneLibrary lib;
+        static PhoneDetail detail;
+        if (!readPhoneLibrary(lib)) {
+            lib = PhoneLibrary{};
+        }
+        if (!readPhoneDetail(detail)) {
+            detail = PhoneDetail{};
+        }
         const int32_t searchCount = lib.query[0] ? static_cast<int32_t>(lib.resultCount)
                                                  : static_cast<int32_t>(lib.recentCount);
         const int32_t recentCount = static_cast<int32_t>(lib.recentCount);
-        const auto enterContent = [&]() {
-            if (page == 0) {
+        const int32_t detailCount = static_cast<int32_t>(detail.trackCount);
+        const auto enterContent = [&](int32_t targetPage) {
+            if (targetPage == 0) {
                 row = 0;
                 index = 2;
             } else {
@@ -1018,7 +1072,11 @@ uint32_t phonePadInput(uint32_t held) {
         };
 
         if ((pressed & buttons::circle) != 0) {
-            if (page != 0) {
+            if (page == 3) {
+                page = navPage;
+                row = __atomic_load_n(&detailReturnRow, __ATOMIC_RELAXED);
+                index = __atomic_load_n(&detailReturnIndex, __ATOMIC_RELAXED);
+            } else if (page != 0) {
                 page = 0;
                 row = 0;
                 index = 2;
@@ -1030,17 +1088,18 @@ uint32_t phonePadInput(uint32_t held) {
         } else if (row == 2) {
             /* Bottom navigation: Left/Right changes the page, Cross/Up enters its content. */
             if ((pressed & buttons::padLeft) != 0) {
-                page = (page + 2) % 3;
+                page = ((navPage >= 0 && navPage <= 2 ? navPage : 0) + 2) % 3;
                 index = page;
                 sound = 0x5e1d47a4u;
                 haptic = 90;
             } else if ((pressed & buttons::padRight) != 0) {
-                page = (page + 1) % 3;
+                page = ((navPage >= 0 && navPage <= 2 ? navPage : 0) + 1) % 3;
                 index = page;
                 sound = 0x5e1d47a4u;
                 haptic = 90;
             } else if ((pressed & buttons::cross) != 0 || (pressed & buttons::padUp) != 0) {
-                enterContent();
+                page = navPage >= 0 && navPage <= 2 ? navPage : 0;
+                enterContent(page);
                 sound = 0x45021b6fu;
                 haptic = 100;
             }
@@ -1143,14 +1202,18 @@ uint32_t phonePadInput(uint32_t held) {
                     if (index >= 0 && index < searchCount) {
                         const PhoneItem &item = lib.query[0] ? lib.results[index] : lib.recent[index];
                         if (item.uri[0]) {
-                            requestPhoneTextCommand(PhoneControl::Command::PlayUri, item.uri);
+                            if (item.kind == 0) {
+                                requestPhoneTextCommand(PhoneControl::Command::PlayUri, item.uri);
+                            } else {
+                                openPhoneDetail(item.uri, 1, 1, index);
+                            }
                         }
                     }
                     sound = 0x45021b6fu;
                     haptic = 140;
                 }
             }
-        } else {
+        } else if (page == 2) {
             /* Library: row 0 recent grid (two columns), row 2 navigation. */
             if (row == 0) {
                 if ((pressed & buttons::padLeft) != 0) {
@@ -1182,7 +1245,38 @@ uint32_t phonePadInput(uint32_t held) {
                     haptic = 80;
                 } else if ((pressed & buttons::cross) != 0) {
                     if (index >= 0 && index < recentCount && lib.recent[index].uri[0]) {
-                        requestPhoneTextCommand(PhoneControl::Command::PlayUri, lib.recent[index].uri);
+                        const PhoneItem &item = lib.recent[index];
+                        if (item.kind == 0) {
+                            requestPhoneTextCommand(PhoneControl::Command::PlayUri, item.uri);
+                        } else {
+                            openPhoneDetail(item.uri, 2, 0, index);
+                        }
+                    }
+                    sound = 0x45021b6fu;
+                    haptic = 140;
+                }
+            }
+        } else {
+            /* Detail page: row 0 track list, row 2 navigation. */
+            if (row == 0) {
+                if ((pressed & buttons::padUp) != 0) {
+                    if (index > 0) {
+                        index--;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::padDown) != 0) {
+                    if (index + 1 < detailCount) {
+                        index++;
+                    } else {
+                        row = 2;
+                        index = navPage;
+                    }
+                    sound = 0x5e1d47a4u;
+                    haptic = 80;
+                } else if ((pressed & buttons::cross) != 0) {
+                    if (index >= 0 && index < detailCount && detail.tracks[index].uri[0]) {
+                        requestPhoneTextCommand(PhoneControl::Command::PlayUri, detail.tracks[index].uri);
                     }
                     sound = 0x45021b6fu;
                     haptic = 140;
