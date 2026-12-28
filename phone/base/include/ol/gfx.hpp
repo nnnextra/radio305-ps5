@@ -163,6 +163,9 @@ class Shape : public Object {
     /* A ">" whose tip is at (x, y), or a "<" when the width and thickness are negative. */
     void drawArrow(float x, float y, float width, float height, float thickness, uint32_t color, double alpha) const;
 
+    /* A filled polygon from x, y pairs. */
+    void drawPolygon(const float *points, int32_t count, uint32_t color, double alpha = 1.0) const;
+
   private:
     void beginGradient(const Gradient &gradient) const;
     void finishRound(const Box &box, float radius) const;

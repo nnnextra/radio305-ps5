@@ -148,8 +148,8 @@ TEST(rowsCanBeChosenByLabel) {
 TEST(aTapBetweenFramesCounts) {
     test::start();
     test::openMenu();
-    ol_core_pad(buttons::cross, 0, 0, 0, 0);
-    ol_core_pad(0, 0, 0, 0, 0);
+    ol_core_pad(buttons::cross, 0, 0, 0, 0, 0);
+    ol_core_pad(0, 0, 0, 0, 0, 0);
     test::game.frameIndex++;
     ol_core_tick();
     test::frame();
@@ -158,7 +158,7 @@ TEST(aTapBetweenFramesCounts) {
 
 TEST(theSticksReachTheMenu) {
     test::start();
-    ol_core_pad(0, 1, -2, 127, -128);
+    ol_core_pad(0, 1, -2, 127, -128, 0);
     test::game.frameIndex++;
     ol_core_tick();
     CHECK_EQUAL(padInput().leftStick.x, 1);
@@ -170,7 +170,7 @@ TEST(theSticksReachTheMenu) {
 TEST(theGameSeesTheWholeStick) {
     test::start();
     for (const int8_t way : {-128, -127, -1, 0, 1, 127}) {
-        const PadAnswer answer = ol_core_pad(0, 0, 0, way, static_cast<int8_t>(-1 - way));
+        const PadAnswer answer = ol_core_pad(0, 0, 0, way, static_cast<int8_t>(-1 - way), 0);
         CHECK_EQUAL(answer.rightX, way + 128);
         CHECK_EQUAL(answer.rightY, 127 - way);
     }
@@ -193,7 +193,7 @@ TEST(aSlowedStickGoesTheSameWay) {
 
     PadAnswer answer = {};
     for (int32_t i = 0; i < 61; i++) { /* the game loads, without frames */
-        answer = ol_core_pad(0, 0, 0, 90, -120);
+        answer = ol_core_pad(0, 0, 0, 90, -120, 0);
     }
     CHECK_EQUAL(answer.rightX, 90 + 128);
 
@@ -401,9 +401,9 @@ TEST(thePauseMenuGetsTheButtons) {
     CHECK(test::shows("Main Page"));
 
     test::game.clock += second; /* no ticks meanwhile */
-    CHECK_EQUAL(ol_core_pad(buttons::circle, 0, 0, 0, 0).hidden, 0);
-    CHECK_EQUAL(ol_core_pad(buttons::padDown, 0, 0, 0, 0).hidden, 0);
-    CHECK_EQUAL(ol_core_pad(0, 0, 0, 0, 0).hidden, 0);
+    CHECK_EQUAL(ol_core_pad(buttons::circle, 0, 0, 0, 0, 0).hidden, 0);
+    CHECK_EQUAL(ol_core_pad(buttons::padDown, 0, 0, 0, 0, 0).hidden, 0);
+    CHECK_EQUAL(ol_core_pad(0, 0, 0, 0, 0, 0).hidden, 0);
     test::game.hud->render(1);
     CHECK(!test::shows("Main Page"));
 

@@ -112,6 +112,11 @@ void putHost(const Game &game, const std::string &settings, const SharedMemory &
     /* These are addresses in the game, not here. */
     host->imageBase = game.base;
     host->clock = reinterpret_cast<uint64_t (*)()>(clock);
+    const uint64_t vibrate = process.libraryFunction("libScePad.sprx", "scePadSetVibration", nullptr);
+    host->padVibrate = reinterpret_cast<int32_t (*)(int32_t, const PadVibration *)>(vibrate);
+    if (vibrate == 0) {
+        log("map: scePadSetVibration not found, the phone has no haptics");
+    }
     host->header = artwork::header;
     host->header.data = reinterpret_cast<const uint8_t *>(region + at.header);
     host->footer = artwork::footer;

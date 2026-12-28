@@ -30,12 +30,40 @@ uint32_t phoneHiddenButtons();
 uint32_t phonePadInput(uint32_t held);
 
 /* Phone home-screen tile state, read on the render thread from the root object. */
-bool readPhoneHomeState(uint64_t rootObject, bool &homeValid, bool &newsSelected, float box[4]);
+struct PhoneHomeInfo {
+    bool valid;
+    bool newsSelected;
+    bool stale;
+    float box[4];
+    int32_t icons;
+    int32_t homeIndex;
+    int32_t childCount;
+    int32_t rootChildren;
+    int32_t containers;
+    int32_t selectedIndex;
+    float largest;
+    float runnerUp;
+    int32_t firstIcons;
+    int32_t firstMeasured;
+    bool firstNews;
+    bool firstLast;
+    uint64_t homeArray;
+};
+
+bool readPhoneHomeState(uint64_t rootObject, PhoneHomeInfo &out);
 void publishPhoneHomeState(bool homeValid, bool newsSelected);
+void updatePhoneStockLabel(uint64_t homeArray, bool hide);
 bool phoneNewsSelected();
 
 /* Whether our full Spotify app is open over the home screen. */
 bool phoneAppOpen();
 void setPhoneAppOpen(bool open);
+
+/* UI feedback requested from the pad hook, played on the script thread. */
+void phoneRequestSound(uint32_t hash);
+void phonePlayPendingSound();
+void phoneNotePadHandle(int32_t handle, uint32_t held);
+void phoneRequestHaptic(uint32_t strength);
+void phoneServiceHaptic();
 
 } // namespace ol

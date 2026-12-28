@@ -257,6 +257,19 @@ void Shape::drawArrow(float x, float y, float width, float height, float thickne
     graphics_.call("endFill");
 }
 
+void Shape::drawPolygon(const float *points, int32_t count, uint32_t color, double alpha) const {
+    if (count < 3 || !points) {
+        return;
+    }
+    graphics_.call("beginFill", color, alpha);
+    graphics_.call("moveTo", points[0], points[1]);
+    for (int32_t i = 1; i < count; i++) {
+        graphics_.call("lineTo", points[i * 2], points[i * 2 + 1]);
+    }
+    graphics_.call("lineTo", points[0], points[1]);
+    graphics_.call("endFill");
+}
+
 bool MaskedLayer::create(const Object &parent) {
     if (!Object::create("flash.display.Sprite") || !parent.addChild(*this) || !mask_.create(parent)) {
         return false;

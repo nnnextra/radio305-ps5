@@ -267,6 +267,8 @@ void runFrame() {
     readInput();
     updatePlay();
     updateKeyboard();
+    phonePlayPendingSound();
+    phoneServiceHaptic();
 
 
     /* The open menu takes over the controller, so it may only be open while it is on screen. */
@@ -445,11 +447,12 @@ void ol_core_sound(void *sound, bool hasSamples) {
     }
 }
 
-PadAnswer ol_core_pad(uint32_t held, int8_t leftX, int8_t leftY, int8_t rightX, int8_t rightY) {
+PadAnswer ol_core_pad(uint32_t held, int8_t leftX, int8_t leftY, int8_t rightX, int8_t rightY, int32_t handle) {
     const uint32_t previous = pad.held.exchange(held);
     pad.pressed.fetchOr(held & ~previous);
     const Stick right = {.x = rightX, .y = rightY};
     pad.sticks.store({.left = {.x = leftX, .y = leftY}, .right = right});
+    phoneNotePadHandle(handle, held);
     const uint32_t phoneHidden = phonePadInput(held);
 
     if (isGamePaused()) {

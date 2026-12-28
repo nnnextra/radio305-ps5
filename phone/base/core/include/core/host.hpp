@@ -24,11 +24,19 @@ struct Picture {
     int32_t height;
 };
 
+struct PadVibration {
+    uint8_t large;
+    uint8_t small;
+};
+
 struct Host {
     uint64_t offsets[offsetCount]; /* live addresses and plain values, by OffsetId::index */
     uint64_t imageBase;
 
     uint64_t (*clock)(); /* microseconds; may be nullptr */
+
+    /* scePadSetVibration in the game process, or nullptr. */
+    int32_t (*padVibrate)(int32_t handle, const PadVibration *param);
 
     Picture header;
     Picture footer;
@@ -65,7 +73,7 @@ struct PadAnswer {
 static_assert(sizeof(PadAnswer) == sizeof(uint64_t), "it must fit into one register");
 
 /* From the controller hook, possibly on another thread. Sticks are signed and centered at 0. */
-PadAnswer ol_core_pad(uint32_t held, int8_t leftX, int8_t leftY, int8_t rightX, int8_t rightY);
+PadAnswer ol_core_pad(uint32_t held, int8_t leftX, int8_t leftY, int8_t rightX, int8_t rightY, int32_t handle);
 
 /* From the render thread's Acquire hook, with the render holder. */
 void ol_core_render(void *holder);

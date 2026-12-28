@@ -240,21 +240,27 @@ void PhoneBridge::pollCommands() {
         return;
     }
     const auto command = static_cast<PhoneControl::Command>(control->command);
+    log("phone: command ", static_cast<uint32_t>(command), " seq ", control->seq);
     std::lock_guard<std::mutex> lock(stateMx_);
     switch (command) {
     case PhoneControl::Command::TogglePlay:
+        log("phone: sending ", state_.status == 1 ? "pause" : "play");
         sendCommand(state_.status == 1 ? "pause" : "play");
         break;
     case PhoneControl::Command::Next:
+        log("phone: sending skip_next");
         sendCommand("skip_next");
         break;
     case PhoneControl::Command::Previous:
+        log("phone: sending skip_prev");
         sendCommand("skip_prev");
         break;
     case PhoneControl::Command::ToggleConnect:
+        log("phone: sending ", state_.active ? "deactivate" : "activate");
         sendCommand(state_.active ? "deactivate" : "activate");
         break;
     case PhoneControl::Command::None:
+        log("phone: command none");
         break;
     }
     uint32_t done = control->seq;

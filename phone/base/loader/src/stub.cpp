@@ -81,6 +81,7 @@ MachineCode padTrampoline(uint64_t previous, uint64_t corePad) {
     code.bytes({0x53});             /* push rbx */
     code.bytes({0x41, 0x54});       /* push r12 */
     code.bytes({0x41, 0x55});       /* push r13 */
+    code.bytes({0x41, 0x89, 0xfc}); /* mov r12d, edi (the controller handle) */
     code.bytes({0x48, 0x89, 0xf3}); /* mov rbx, rsi (the controller's state) */
     code.call(previous);
     code.bytes({0x41, 0x89, 0xc5}); /* mov r13d, eax (the result) */
@@ -96,6 +97,7 @@ MachineCode padTrampoline(uint64_t previous, uint64_t corePad) {
     code.bytes({0x83, 0xe9, 0x80});             /* sub ecx, 0x80 */
     code.bytes({0x44, 0x0f, 0xb6, 0x43, 0x07}); /* movzx r8d, byte [rbx+7] */
     code.bytes({0x41, 0x83, 0xe8, 0x80});       /* sub r8d, 0x80 */
+    code.bytes({0x45, 0x89, 0xe1});             /* mov r9d, r12d (the controller handle) */
     code.call(corePad);
     code.bytes({0x89, 0xc1});             /* mov ecx, eax */
     code.bytes({0xf7, 0xd1});             /* not ecx */
