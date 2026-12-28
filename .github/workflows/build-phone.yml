@@ -61,7 +61,7 @@ jobs:
         run: |
           clang++ --version | head -1
           ld.lld --version | head -1
-          make payload
+          make payload HIDE_CODE=1
           test -s build/radio305-phone.elf
           ls -l build/radio305-phone.elf
           sha256sum build/radio305-phone.elf
