@@ -804,7 +804,7 @@ void placePhoneText(const gfx::Text &text, const Box &box, const char *font, int
     if (bold) {
         out.append("<b>");
     }
-    appendEscaped(out, body, 64);
+    appendEscaped(out, body, 120);
     if (bold) {
         out.append("</b>");
     }
@@ -921,6 +921,38 @@ void drawLibraryIcon(gfx::Shape &shape, float cx, float cy, uint32_t color) {
     shape.drawRound({.x = cx + 8.0F, .y = cy - 11.0F, .width = 4.0F, .height = 23.0F}, 2.0F, color, 1.0);
 }
 
+void drawEllipseRing(gfx::Shape &shape, float cx, float cy, float rx, float ry, float thickness, uint32_t color,
+                     double alpha = 1.0) {
+    if (rx <= 0.0F || ry <= 0.0F || thickness <= 0.0F) {
+        return;
+    }
+    const float innerX = rx - thickness;
+    const float innerY = ry - thickness;
+    if (innerX <= 0.0F || innerY <= 0.0F) {
+        shape.drawEllipse({.x = cx - rx, .y = cy - ry, .width = rx * 2.0F, .height = ry * 2.0F}, color, alpha);
+        return;
+    }
+    constexpr int32_t segments = 56;
+    constexpr float twoPi = 6.28318530718F;
+    for (int32_t i = 0; i < segments; i++) {
+        const float a0 = (twoPi * static_cast<float>(i)) / static_cast<float>(segments);
+        const float a1 = (twoPi * static_cast<float>(i + 1)) / static_cast<float>(segments) + 0.004F;
+        const float c0 = __builtin_cosf(a0), s0 = __builtin_sinf(a0);
+        const float c1 = __builtin_cosf(a1), s1 = __builtin_sinf(a1);
+        const float points[] = {
+            cx + (c0 * rx),      cy + (s0 * ry),      cx + (c1 * rx),      cy + (s1 * ry),
+            cx + (c1 * innerX),  cy + (s1 * innerY),  cx + (c0 * innerX),  cy + (s0 * innerY),
+        };
+        shape.drawPolygon(points, 4, color, alpha);
+    }
+}
+
+void drawDeviceIcon(gfx::Shape &shape, float cx, float cy, uint32_t color, uint32_t hole) {
+    shape.drawRound({.x = cx - 6.0F, .y = cy - 10.0F, .width = 12.0F, .height = 20.0F}, 3.0F, color, 1.0);
+    shape.drawRound({.x = cx - 3.5F, .y = cy - 6.5F, .width = 7.0F, .height = 4.0F}, 1.5F, hole, 1.0);
+    shape.drawEllipse({.x = cx - 2.0F, .y = cy + 2.0F, .width = 4.0F, .height = 4.0F}, hole, 1.0);
+}
+
 void formatPhoneTime(char (&out)[16], uint32_t milliseconds) {
     const uint32_t seconds = milliseconds / 1000;
     TextWriter writer(out);
@@ -961,7 +993,6 @@ class PhoneObjects {
         cover_.hide();
         coverLayer_.setVisible(false);
         coverLayer_.mask().setVisible(false);
-        appKicker_.setVisible(false);
         appBrand_.setVisible(false);
         appStatus_.setVisible(false);
         appTitle_.setVisible(false);
@@ -981,24 +1012,28 @@ class PhoneObjects {
         constexpr float width = 512.0F;
         constexpr float height = 1024.0F;
         constexpr uint32_t green = 0x1ED760;
-        constexpr uint32_t surface = 0x17201B;
-        constexpr uint32_t border = 0x26342C;
-        constexpr uint32_t muted = 0x8F9893;
+        constexpr uint32_t surface = 0x17211B;
+        constexpr uint32_t border = 0x2A3A31;
+        constexpr uint32_t muted = 0x8D9892;
+        constexpr uint32_t textGray = 0xB3B3B3;
         const int32_t focusRow = phoneFocusRow();
         const int32_t focusIndex = phoneFocusIndex();
         const int32_t index = focusIndex < 0 ? 0 : (focusIndex > 4 ? 4 : focusIndex);
 
         appCanvas_.setVisible(true);
         appCanvas_.clear();
-        appCanvas_.drawRound({.x = 0.0F, .y = 0.0F, .width = width, .height = height}, 0.0F, 0x0E1411, 1.0);
-        appCanvas_.drawEllipse({.x = 300.0F, .y = -150.0F, .width = 300.0F, .height = 300.0F}, green, 0.13);
-        appCanvas_.drawEllipse({.x = -100.0F, .y = 700.0F, .width = 320.0F, .height = 320.0F}, green, 0.05);
+        const Accent background = {.left = 0x111B16, .right = 0x080C0A};
+        appBackground_.setColors(background, 1.0);
+        appBackground_.place({.x = 0.0F, .y = 0.0F, .width = width, .height = height}, 1.5707963F);
+        appCanvas_.drawRound({.x = 0.0F, .y = 0.0F, .width = width, .height = height}, 0.0F, appBackground_);
+        appCanvas_.drawEllipse({.x = 90.0F, .y = -170.0F, .width = 500.0F, .height = 380.0F}, green, 0.075);
+        appCanvas_.drawEllipse({.x = -160.0F, .y = 620.0F, .width = 380.0F, .height = 380.0F}, green, 0.035);
 
         /* Top bar. */
-        appCanvas_.drawEllipse({.x = 28.0F, .y = 22.0F, .width = 36.0F, .height = 36.0F}, green, 1.0);
-        drawSpotifyLogo(appCanvas_, 46.0F, 40.0F, 36.0F, 0x000000);
-        appCanvas_.drawRound({.x = 342.0F, .y = 21.0F, .width = 152.0F, .height = 38.0F}, 19.0F, border, 1.0);
-        appCanvas_.drawRound({.x = 343.5F, .y = 22.5F, .width = 149.0F, .height = 35.0F}, 17.5F, surface, 1.0);
+        appCanvas_.drawEllipse({.x = 36.0F, .y = 24.0F, .width = 34.0F, .height = 34.0F}, green, 1.0);
+        drawSpotifyLogo(appCanvas_, 53.0F, 41.0F, 34.0F, 0x000000);
+        appCanvas_.drawRound({.x = 350.0F, .y = 24.0F, .width = 124.0F, .height = 34.0F}, 17.0F, border, 1.0);
+        appCanvas_.drawRound({.x = 351.2F, .y = 25.2F, .width = 121.6F, .height = 31.6F}, 15.8F, surface, 1.0);
 
         const char *statusLabel = "Ready";
         uint32_t dotColor = muted;
@@ -1013,91 +1048,91 @@ class PhoneObjects {
             dotColor = green;
         } else if (phone.status == 2) {
             statusLabel = "Paused";
-            dotColor = 0xB3B3B3;
+            dotColor = textGray;
         }
-        appCanvas_.drawEllipse({.x = 358.0F, .y = 35.0F, .width = 10.0F, .height = 10.0F}, dotColor, 1.0);
+        appCanvas_.drawEllipse({.x = 365.0F, .y = 36.0F, .width = 9.0F, .height = 9.0F}, dotColor, 1.0);
 
-        /* Album artwork placeholder (covered by the masked image once loaded). */
-        appCanvas_.drawRound({.x = 70.0F, .y = 98.0F, .width = 372.0F, .height = 372.0F}, 30.0F, 0x000000, 0.25);
-        appCanvas_.drawRound({.x = 76.0F, .y = 104.0F, .width = 360.0F, .height = 360.0F}, 26.0F, border, 1.0);
-        appCanvas_.drawRound({.x = 79.0F, .y = 107.0F, .width = 354.0F, .height = 354.0F}, 23.0F, 0x14231C, 1.0);
-        appCanvas_.drawEllipse({.x = 166.0F, .y = 194.0F, .width = 180.0F, .height = 180.0F}, green, 1.0);
-        drawSpotifyLogo(appCanvas_, 256.0F, 284.0F, 180.0F, 0x000000);
+        /* Album artwork, full-width like the phone app; the masked cover sits on top. */
+        appCanvas_.drawRound({.x = 42.0F, .y = 106.0F, .width = 432.0F, .height = 424.0F}, 16.0F, 0x000000, 0.32F);
+        appCanvas_.drawRound({.x = 40.0F, .y = 96.0F, .width = 432.0F, .height = 432.0F}, 12.0F, 0x131D18, 1.0);
+        appCanvas_.drawEllipse({.x = 188.0F, .y = 244.0F, .width = 136.0F, .height = 136.0F}, green, 1.0);
+        drawSpotifyLogo(appCanvas_, 256.0F, 312.0F, 136.0F, 0x000000);
 
         /* Progress bar. */
         const uint32_t duration = phone.durationMs;
         const uint32_t position = duration > 0 && phone.positionMs > duration ? duration : phone.positionMs;
         const float totalSeconds = duration > 0 ? static_cast<float>(position) / static_cast<float>(duration) : 0.0F;
         if (focusRow == 1) {
-            appCanvas_.drawRound({.x = 30.0F, .y = 606.0F, .width = 452.0F, .height = 40.0F}, 20.0F, border, 1.0);
-            appCanvas_.drawRound({.x = 31.5F, .y = 607.5F, .width = 449.0F, .height = 37.0F}, 18.5F, surface,
-                                 1.0);
+            appCanvas_.drawRound({.x = 26.0F, .y = 632.0F, .width = 460.0F, .height = 30.0F}, 15.0F, border, 1.0);
+            appCanvas_.drawRound({.x = 27.4F, .y = 633.4F, .width = 457.2F, .height = 27.2F}, 13.6F, surface, 1.0);
         }
-        const float barY = focusRow == 1 ? 622.0F : 624.0F;
+        const float barY = focusRow == 1 ? 644.0F : 644.0F;
         const float barH = focusRow == 1 ? 6.0F : 4.0F;
-        appCanvas_.drawRound({.x = 48.0F, .y = barY, .width = 416.0F, .height = barH}, barH * 0.5F, 0x39443E, 1.0);
-        const float played = 416.0F * totalSeconds;
+        const float barMid = barY + (barH * 0.5F);
+        appCanvas_.drawRound({.x = 40.0F, .y = barY, .width = 432.0F, .height = barH}, barH * 0.5F, 0x3C4641, 1.0);
+        const float played = 432.0F * totalSeconds;
         if (totalSeconds > 0.0F) {
-            appCanvas_.drawRound({.x = 48.0F, .y = barY, .width = played, .height = barH}, barH * 0.5F, 0xFFFFFF,
-                                 1.0);
+            appCanvas_.drawRound({.x = 40.0F, .y = barY, .width = played > 2.0F ? played : 2.0F, .height = barH},
+                                 barH * 0.5F, 0xFFFFFF, 1.0);
         }
-        const float knobX = 48.0F + played;
+        const float knobX = 40.0F + played;
         if (focusRow == 1) {
-            appCanvas_.drawEllipse({.x = knobX - 8.0F, .y = 617.0F, .width = 16.0F, .height = 16.0F}, green, 1.0);
-            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = 620.0F, .width = 10.0F, .height = 10.0F}, 0xFFFFFF,
+            appCanvas_.drawEllipse({.x = knobX - 9.0F, .y = barMid - 9.0F, .width = 18.0F, .height = 18.0F}, green,
                                    1.0);
+            appCanvas_.drawEllipse({.x = knobX - 5.5F, .y = barMid - 5.5F, .width = 11.0F, .height = 11.0F},
+                                   0xFFFFFF, 1.0);
         } else if (totalSeconds > 0.0F) {
-            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = 620.0F, .width = 10.0F, .height = 10.0F}, 0xFFFFFF,
-                                   1.0);
+            appCanvas_.drawEllipse({.x = knobX - 5.0F, .y = barMid - 5.0F, .width = 10.0F, .height = 10.0F},
+                                   0xFFFFFF, 1.0);
         }
 
-        /* Playback controls. */
-        const float controlY = 706.0F;
-        const auto drawControlBody = [&](float cx, int32_t item) {
-            const bool focused = focusRow == 0 && index == item;
-            appCanvas_.drawEllipse({.x = cx - (focused ? 30.0F : 28.0F), .y = controlY - (focused ? 30.0F : 28.0F),
-                                    .width = focused ? 60.0F : 56.0F, .height = focused ? 60.0F : 56.0F},
-                                   focused ? green : border, 1.0);
-            appCanvas_.drawEllipse({.x = cx - 26.0F, .y = controlY - 26.0F, .width = 52.0F, .height = 52.0F}, surface,
-                                   1.0);
-        };
-        drawControlBody(88.0F, 0);
-        drawControlBody(152.0F, 1);
-        drawControlBody(360.0F, 3);
-        drawControlBody(424.0F, 4);
-        if (focusRow == 0 && index == 2) {
-            appCanvas_.drawEllipse({.x = 212.0F, .y = controlY - 44.0F, .width = 88.0F, .height = 88.0F}, green, 1.0);
+        /* Playback controls: plain Spotify glyphs, with a quiet green focus treatment. */
+        const float controlY = 746.0F;
+        const float sideX[4] = {56.0F, 148.0F, 364.0F, 454.0F};
+        const int32_t sideItem[4] = {0, 1, 3, 4};
+        for (int32_t i = 0; i < 4; i++) {
+            if (focusRow == 0 && index == sideItem[i]) {
+                appCanvas_.drawEllipse({.x = sideX[i] - 26.0F, .y = controlY - 26.0F, .width = 52.0F,
+                                        .height = 52.0F},
+                                       green, 0.16);
+                drawEllipseRing(appCanvas_, sideX[i], controlY, 26.0F, 26.0F, 1.8F, green, 0.95);
+            }
+        }
+        const bool playFocused = focusRow == 0 && index == 2;
+        if (playFocused) {
+            drawEllipseRing(appCanvas_, 256.0F, controlY, 46.0F, 46.0F, 3.2F, green, 1.0);
         } else {
-            appCanvas_.drawEllipse({.x = 206.0F, .y = controlY - 50.0F, .width = 100.0F, .height = 100.0F}, green,
-                                   0.10);
+            appCanvas_.drawEllipse({.x = 212.0F, .y = controlY - 44.0F, .width = 88.0F, .height = 88.0F}, green, 0.09);
         }
         const uint32_t shuffleColor = phone.shuffle != 0 ? green : 0xFFFFFF;
         const uint32_t repeatColor = phone.repeat != 0 ? green : 0xFFFFFF;
-        drawShuffle(appCanvas_, 88.0F, controlY, shuffleColor);
-        drawPrevious(appCanvas_, 152.0F, controlY, 0xFFFFFF);
+        drawShuffle(appCanvas_, sideX[0], controlY, shuffleColor);
+        drawPrevious(appCanvas_, sideX[1], controlY, 0xFFFFFF);
         appCanvas_.drawEllipse({.x = 218.0F, .y = controlY - 38.0F, .width = 76.0F, .height = 76.0F}, 0xFFFFFF, 1.0);
         if (phone.status == 1) {
-            appCanvas_.drawRound({.x = 243.0F, .y = controlY - 18.0F, .width = 9.0F, .height = 36.0F}, 3.0F,
-                                 0x0E1411, 1.0);
-            appCanvas_.drawRound({.x = 260.0F, .y = controlY - 18.0F, .width = 9.0F, .height = 36.0F}, 3.0F,
-                                 0x0E1411, 1.0);
+            appCanvas_.drawRound({.x = 242.5F, .y = controlY - 15.0F, .width = 8.0F, .height = 30.0F}, 2.5F,
+                                 0x0B100D, 1.0);
+            appCanvas_.drawRound({.x = 261.5F, .y = controlY - 15.0F, .width = 8.0F, .height = 30.0F}, 2.5F,
+                                 0x0B100D, 1.0);
         } else {
-            drawTriangle(appCanvas_, 247.0F, controlY - 20.0F, 247.0F, controlY + 20.0F, 282.0F, controlY, 0x0E1411);
+            drawTriangle(appCanvas_, 248.0F, controlY - 15.0F, 248.0F, controlY + 15.0F, 273.0F, controlY,
+                         0x0B100D);
         }
-        drawNext(appCanvas_, 360.0F, controlY, 0xFFFFFF);
-        drawRepeat(appCanvas_, 424.0F, controlY, repeatColor);
+        drawNext(appCanvas_, sideX[2], controlY, 0xFFFFFF);
+        drawRepeat(appCanvas_, sideX[3], controlY, repeatColor);
 
         /* Bottom navigation bar. */
         appCanvas_.drawRound({.x = 0.0F, .y = 942.0F, .width = width, .height = 82.0F}, 0.0F, 0x0A0F0D, 1.0);
-        appCanvas_.drawRound({.x = 0.0F, .y = 941.0F, .width = width, .height = 1.5F}, 0.0F, 0x223029, 1.0);
-        appCanvas_.drawRound({.x = 72.0F, .y = 952.0F, .width = 48.0F, .height = 36.0F}, 18.0F, 0x17231D, 1.0);
-        drawHomeIcon(appCanvas_, 96.0F, 969.0F, 0xFFFFFF);
-        drawSearchIcon(appCanvas_, 256.0F, 969.0F, 0xB3B3B3, 0x0A0F0D);
-        drawLibraryIcon(appCanvas_, 416.0F, 969.0F, 0xB3B3B3);
+        appCanvas_.drawRound({.x = 0.0F, .y = 941.0F, .width = width, .height = 1.2F}, 0.0F, 0x26332D, 1.0);
+        appCanvas_.drawRound({.x = 72.0F, .y = 951.0F, .width = 48.0F, .height = 34.0F}, 17.0F, 0x17271F, 1.0);
+        drawHomeIcon(appCanvas_, 96.0F, 968.0F, 0xFFFFFF);
+        drawSearchIcon(appCanvas_, 256.0F, 968.0F, 0xAAB3AE, 0x0A0F0D);
+        drawLibraryIcon(appCanvas_, 416.0F, 968.0F, 0xAAB3AE);
 
         char sub[160];
         TextWriter subOut(sub);
         const char *device = phone.device[0] ? phone.device : "Grand Theft Auto 6";
+        const bool activeDevice = phone.connected && phone.loggedIn && phone.active;
         if (phone.message[0]) {
             subOut.append(phone.message);
         } else if (!phone.connected) {
@@ -1113,6 +1148,8 @@ class PhoneObjects {
         } else {
             subOut.append("Ready on ", device);
         }
+        const uint32_t deviceColor = activeDevice ? green : muted;
+        drawDeviceIcon(appCanvas_, 49.0F, 850.0F, deviceColor, 0x0C130F);
 
         char elapsed[16];
         char total[16];
@@ -1121,31 +1158,35 @@ class PhoneObjects {
 
         const char *title = phone.title[0] ? phone.title : "Nothing playing";
         const char *artist = phone.artist[0] ? phone.artist : (phone.title[0] ? "" : "Open Spotify and pick a song");
-        const char *hint = focusRow == 1 ? "Left/Right Seek   Up Transport   Circle Back"
-                                         : "D-pad Move   Cross Select   Triangle Play   Square Connect   Circle Back";
-        placePhoneText(appKicker_, {.x = 48.0F, .y = 72.0F, .width = 220.0F, .height = 20.0F}, "$font15", 10,
-                       "7F8A84", "NOW PLAYING", false, "left");
-        placePhoneText(appBrand_, {.x = 74.0F, .y = 22.0F, .width = 220.0F, .height = 40.0F}, "$font14", 26, "FFFFFF",
+        const char *hint = focusRow == 1 ? "Left / Right  Seek     Up  Transport     Circle  Back"
+                                         : "D-pad Move   Cross Select   Triangle Play/Pause   Circle Back";
+        size_t titleLength = 0;
+        while (title[titleLength] && titleLength < 80) {
+            titleLength++;
+        }
+        const int32_t titleSize = titleLength <= 18 ? 30 : (titleLength <= 26 ? 26 : (titleLength <= 34 ? 23 : 20));
+
+        placePhoneText(appBrand_, {.x = 78.0F, .y = 22.0F, .width = 220.0F, .height = 44.0F}, "$font14", 28, "FFFFFF",
                        "Spotify", true, "left");
-        placePhoneText(appStatus_, {.x = 376.0F, .y = 23.0F, .width = 106.0F, .height = 34.0F}, "$font15", 13,
-                       "D2D2D2", statusLabel, false, "left");
-        placePhoneText(appTitle_, {.x = 48.0F, .y = 488.0F, .width = 416.0F, .height = 42.0F}, "$font14", 27,
+        placePhoneText(appStatus_, {.x = 380.0F, .y = 26.0F, .width = 88.0F, .height = 30.0F}, "$font15", 13,
+                       "D8DFDB", statusLabel, false, "left");
+        placePhoneText(appTitle_, {.x = 40.0F, .y = 544.0F, .width = 432.0F, .height = 40.0F}, "$font14", titleSize,
                        "FFFFFF", title, true, "left");
-        placePhoneText(appArtist_, {.x = 48.0F, .y = 530.0F, .width = 416.0F, .height = 30.0F}, "$font15", 18,
+        placePhoneText(appArtist_, {.x = 40.0F, .y = 586.0F, .width = 432.0F, .height = 28.0F}, "$font15", 18,
                        "B3B3B3", artist, false, "left");
-        placePhoneText(appSub_, {.x = 48.0F, .y = 564.0F, .width = 416.0F, .height = 26.0F}, "$font15", 13,
-                       "8F9893", sub, false, "left");
-        placePhoneText(appElapsed_, {.x = 48.0F, .y = 648.0F, .width = 140.0F, .height = 22.0F}, "$font15", 11,
-                       "8F9893", elapsed, false, "left");
-        placePhoneText(appDuration_, {.x = 324.0F, .y = 648.0F, .width = 140.0F, .height = 22.0F}, "$font15", 11,
-                       "8F9893", total, false, "right");
-        placePhoneText(appHint_, {.x = 2.0F, .y = 858.0F, .width = 508.0F, .height = 34.0F}, "$font15", 9,
-                       "7F8A84", hint, false, "center");
-        placePhoneText(navHome_, {.x = 36.0F, .y = 994.0F, .width = 120.0F, .height = 24.0F}, "$font15", 13,
-                       "FFFFFF", "Home", false, "center");
-        placePhoneText(navSearch_, {.x = 196.0F, .y = 994.0F, .width = 120.0F, .height = 24.0F}, "$font15", 12,
+        placePhoneText(appSub_, {.x = 64.0F, .y = 838.0F, .width = 408.0F, .height = 28.0F}, "$font15", 14,
+                       activeDevice ? "1ED760" : "9AA49E", sub, false, "left");
+        placePhoneText(appElapsed_, {.x = 40.0F, .y = 662.0F, .width = 150.0F, .height = 22.0F}, "$font15", 11,
+                       "99A49E", elapsed, false, "left");
+        placePhoneText(appDuration_, {.x = 322.0F, .y = 662.0F, .width = 150.0F, .height = 22.0F}, "$font15", 11,
+                       "99A49E", total, false, "right");
+        placePhoneText(appHint_, {.x = 10.0F, .y = 896.0F, .width = 492.0F, .height = 26.0F}, "$font15", 10,
+                       "7C8882", hint, false, "center");
+        placePhoneText(navHome_, {.x = 36.0F, .y = 991.0F, .width = 120.0F, .height = 24.0F}, "$font15", 13,
+                       "FFFFFF", "Home", true, "center");
+        placePhoneText(navSearch_, {.x = 196.0F, .y = 991.0F, .width = 120.0F, .height = 24.0F}, "$font15", 12,
                        "8F9893", "Search", false, "center");
-        placePhoneText(navLibrary_, {.x = 336.0F, .y = 994.0F, .width = 160.0F, .height = 24.0F}, "$font15", 12,
+        placePhoneText(navLibrary_, {.x = 336.0F, .y = 991.0F, .width = 160.0F, .height = 24.0F}, "$font15", 12,
                        "8F9893", "Your Library", false, "center");
 
         const uint32_t coverKey = phoneCoverKey();
@@ -1155,11 +1196,11 @@ class PhoneObjects {
             cover_.poll();
             if (cover_.isLoaded()) {
                 coverLayer_.mask().clear();
-                coverLayer_.mask().drawRound({.x = 88.0F, .y = 116.0F, .width = 336.0F, .height = 336.0F}, 20.0F,
+                coverLayer_.mask().drawRound({.x = 40.0F, .y = 96.0F, .width = 432.0F, .height = 432.0F}, 12.0F,
                                              0xFFFFFF, 1.0);
                 coverLayer_.mask().setVisible(true);
                 coverLayer_.setVisible(true);
-                cover_.place({.x = 88.0F, .y = 116.0F, .width = 336.0F, .height = 336.0F});
+                cover_.place({.x = 40.0F, .y = 96.0F, .width = 432.0F, .height = 432.0F});
                 coverLoaded = true;
             } else {
                 cover_.hide();
@@ -1173,7 +1214,6 @@ class PhoneObjects {
             static_cast<void>(root_.addChild(coverLayer_.mask()));
             static_cast<void>(root_.addChild(coverLayer_));
         }
-        static_cast<void>(root_.addChild(appKicker_));
         static_cast<void>(root_.addChild(appBrand_));
         static_cast<void>(root_.addChild(appStatus_));
         static_cast<void>(root_.addChild(appTitle_));
@@ -1201,12 +1241,12 @@ class PhoneObjects {
         }
         tileCanvas_.setVisible(true);
         tileCanvas_.clear();
+        const float cx = x + (w * 0.5F);
+        const float cy = y + (h * 0.5F);
         if (newsSelected) {
-            const float ringInsetX = w * 0.03F;
-            const float ringInsetY = h * 0.03F;
-            tileCanvas_.drawEllipse({.x = x + ringInsetX, .y = y + ringInsetY, .width = w - (2.0F * ringInsetX),
-                                     .height = h - (2.0F * ringInsetY)},
-                                    0xF5F5F7, 1.0);
+            /* A true ring with a small transparent gap, like the selected stock app icons. */
+            const float thickness = (w < h ? w : h) * 0.03F;
+            drawEllipseRing(tileCanvas_, cx, cy, w * 0.49F, h * 0.49F, thickness, 0xF5F5F7, 1.0);
         }
         const float insetX = w * 0.07F;
         const float insetY = h * 0.07F;
@@ -1214,8 +1254,7 @@ class PhoneObjects {
         const float circleH = h - (2.0F * insetY);
         tileCanvas_.drawEllipse({.x = x + insetX, .y = y + insetY, .width = circleW, .height = circleH}, 0x1ED760,
                                 1.0);
-        drawSpotifyLogo(tileCanvas_, x + (w * 0.5F), y + (h * 0.5F), (circleW < circleH ? circleW : circleH),
-                        0x000000);
+        drawSpotifyLogo(tileCanvas_, cx, cy, (circleW < circleH ? circleW : circleH), 0x000000);
         static_cast<void>(root_.addChild(tileCanvas_));
         if (newsSelected) {
             constexpr float pillX = 178.0F;
@@ -1231,7 +1270,7 @@ class PhoneObjects {
   private:
     bool build() {
         if (!root_.openRoot() || !appCanvas_.create(root_) || !tileCanvas_.create(root_) ||
-            !coverLayer_.create(root_) || !cover_.create(coverLayer_) || !appKicker_.createPlain(root_) ||
+            !coverLayer_.create(root_) || !cover_.create(coverLayer_) || !appBackground_.create() ||
             !appBrand_.createPlain(root_) || !appStatus_.createPlain(root_) || !appTitle_.createPlain(root_) ||
             !appArtist_.createPlain(root_) || !appSub_.createPlain(root_) || !appElapsed_.createPlain(root_) ||
             !appDuration_.createPlain(root_) || !appHint_.createPlain(root_) || !navHome_.createPlain(root_) ||
@@ -1249,7 +1288,7 @@ class PhoneObjects {
     gfx::Shape tileCanvas_;
     gfx::MaskedLayer coverLayer_;
     gfx::Image cover_;
-    gfx::Text appKicker_;
+    gfx::Gradient appBackground_;
     gfx::Text appBrand_;
     gfx::Text appStatus_;
     gfx::Text appTitle_;

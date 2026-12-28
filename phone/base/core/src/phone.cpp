@@ -504,9 +504,13 @@ constexpr uint64_t radioRequestRva = 0x69fe6a0ULL;
 constexpr uint64_t headphonesOnRva = 0x69fbe50ULL;
 
 constexpr uint64_t ringBlockOffset = 0x3F000;
-constexpr uint64_t phoneRingOffset = 0x18000;
-constexpr uint32_t ringFrames = 16384;
+/* The phone ring sits between the game ring (0x4000..0x14000) and the icon staging buffer at
+ * 0x18000, which Radio 305 overwrites with compressed album art on every track change. */
+constexpr uint64_t phoneRingOffset = 0x14000;
+constexpr uint32_t ringFrames = 4096;
+constexpr uint32_t ringPrefillFrames = 2048;
 constexpr uint64_t phoneRingWposOffset = 0x1F00;
+constexpr uint64_t phoneRingEpochOffset = 0x1F04;
 
 enum SystemSoundIndex {
     soundAudioInit = 0,
@@ -574,22 +578,50 @@ bool audioThreadAvailable(const Host *active) {
     return true;
 }
 
+void fillZeroBlock(int16_t *samples) {
+    for (uint32_t i = 0; i < 512; i++) {
+        samples[i] = 0;
+    }
+}
+
+void fadeOutBlock(int16_t *samples, int16_t &lastL, int16_t &lastR) {
+    for (uint32_t i = 0; i < 256; i++) {
+        const int32_t gain = 255 - static_cast<int32_t>(i);
+        samples[i * 2] = static_cast<int16_t>((static_cast<int32_t>(lastL) * gain) / 256);
+        samples[i * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(lastR) * gain) / 256);
+    }
+    lastL = 0;
+    lastR = 0;
+}
+
 void *phoneAudioThread(void *) {
     static int16_t samples[256 * 2] __attribute__((aligned(64)));
     int32_t port = -1;
     uint32_t cursor = 0;
-    bool any = false;
+    uint32_t seenEpoch = 0xFFFFFFFFu;
+    bool primed = false;
+    uint32_t ramp = 64; /* fade-in over 64 frames (~1.3 ms) */
+    int16_t lastL = 0, lastR = 0;
     for (;;) {
         const bool wanted = __atomic_load_n(&phoneAudioWanted, __ATOMIC_ACQUIRE) != 0;
         if (!wanted) {
             if (port >= 0) {
-                (void)sysSound(soundAudioOutput, static_cast<uint64_t>(port));
+                if (lastL != 0 || lastR != 0) {
+                    fadeOutBlock(samples, lastL, lastR);
+                    (void)sysSound(soundAudioOutput, static_cast<uint64_t>(port),
+                                   reinterpret_cast<uintptr_t>(samples));
+                }
+                (void)sysSound(soundAudioOutput, static_cast<uint64_t>(port), 0); /* wait out the last block */
                 (void)sysSound(soundAudioClose, static_cast<uint64_t>(port));
                 port = -1;
                 __atomic_store_n(&phoneAudioState, 0, __ATOMIC_RELEASE);
             }
+            cursor = 0;
+            seenEpoch = 0xFFFFFFFFu;
+            primed = false;
+            ramp = 64;
+            lastL = lastR = 0;
             (void)sysSound(soundUsleep, 10000);
-            any = false;
             continue;
         }
         if (port < 0) {
@@ -605,54 +637,114 @@ void *phoneAudioThread(void *) {
                 continue;
             }
             port = opened;
-            any = false;
+            cursor = 0;
+            seenEpoch = 0xFFFFFFFFu;
+            primed = false;
+            ramp = 64;
+            lastL = lastR = 0;
             __atomic_store_n(&phoneAudioState, 2, __ATOMIC_RELEASE);
         }
+
         const uint64_t block = __atomic_load_n(&phoneAudioBlock, __ATOMIC_RELAXED);
         bool haveBlock = false;
         uint32_t wpos = 0;
+        uint32_t epoch = 0;
         if (block && memory::isReadable(static_cast<uintptr_t>(block), ringBlockOffset + 16)) {
             uint64_t tag[2] = {};
             if (memory::readBytes(static_cast<uintptr_t>(block + ringBlockOffset), tag, sizeof tag)) {
                 const char expected[8] = {'S', 'R', 'B', 'L', 'O', 'C', 'K', '1'};
-                haveBlock = __builtin_memcmp(tag, expected, 8) == 0 &&
-                            tag[1] == block;
+                haveBlock = __builtin_memcmp(tag, expected, 8) == 0 && tag[1] == block;
             }
             if (haveBlock) {
+                epoch = *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(block + phoneRingEpochOffset));
                 wpos = *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(block + phoneRingWposOffset));
             }
         }
+
+        if (haveBlock && epoch != seenEpoch) {
+            /* New track / phone mode start: drop the old stream with a short fade, then wait for
+             * the new prefill so the two songs never meet as a waveform jump. */
+            seenEpoch = epoch;
+            cursor = 0;
+            primed = false;
+            ramp = 64;
+            if (lastL != 0 || lastR != 0) {
+                fadeOutBlock(samples, lastL, lastR);
+                const int32_t sent = sysSound(soundAudioOutput, static_cast<uint64_t>(port),
+                                              reinterpret_cast<uintptr_t>(samples));
+                if (sent < 0) {
+                    (void)sysSound(soundAudioClose, static_cast<uint64_t>(port));
+                    port = -1;
+                    __atomic_store_n(&phoneAudioState, 3, __ATOMIC_RELEASE);
+                    (void)sysSound(soundUsleep, 20000);
+                }
+                continue;
+            }
+        }
+
         bool filled = false;
         if (haveBlock) {
-            if (!any) {
-                cursor = wpos;
-                any = true;
-            }
-            const int32_t available = static_cast<int32_t>(wpos - cursor);
-            if (available < 2400) {
-                if (available < -8192) {
+            int32_t available = static_cast<int32_t>(wpos - cursor);
+            if (!primed) {
+                if (available < 0) {
                     cursor = wpos;
+                    available = 0;
                 }
-                /* Wait until a small lead has built up before playing. */
-            } else {
-                if (available > static_cast<int32_t>(ringFrames - 2048)) {
-                    cursor = wpos - 2400;
+                if (available >= static_cast<int32_t>(ringPrefillFrames)) {
+                    primed = true;
+                    ramp = 0;
                 }
-                const auto *ring = reinterpret_cast<const volatile int16_t *>(static_cast<uintptr_t>(block + phoneRingOffset));
-                const uint32_t pos = cursor & (ringFrames - 1);
-                for (uint32_t i = 0; i < 512; i++) {
-                    const uint32_t index = (pos * 2 + i) & ((ringFrames * 2) - 1);
-                    samples[i] = ring[index];
+            }
+            if (primed) {
+                if (available > static_cast<int32_t>(ringFrames - 512)) {
+                    /* The reader fell far behind (game pause, stalled port): keep bounded latency. */
+                    cursor = wpos - ringPrefillFrames;
+                    available = static_cast<int32_t>(ringPrefillFrames);
+                    ramp = 0;
                 }
-                cursor += 256;
-                filled = true;
+                if (available >= 256) {
+                    const auto *ring = reinterpret_cast<const volatile int16_t *>(
+                        static_cast<uintptr_t>(block + phoneRingOffset));
+                    const uint32_t pos = cursor & (ringFrames - 1);
+                    for (uint32_t i = 0; i < 512; i++) {
+                        const uint32_t index = (pos * 2 + i) & ((ringFrames * 2) - 1);
+                        samples[i] = ring[index];
+                    }
+                    cursor += 256;
+                    if (ramp < 64) {
+                        for (uint32_t i = 0; i < 256; i++) {
+                            if (ramp < 64) {
+                                ramp++;
+                            }
+                            samples[i * 2] = static_cast<int16_t>(
+                                (static_cast<int32_t>(samples[i * 2]) * static_cast<int32_t>(ramp)) / 64);
+                            samples[i * 2 + 1] = static_cast<int16_t>(
+                                (static_cast<int32_t>(samples[i * 2 + 1]) * static_cast<int32_t>(ramp)) / 64);
+                        }
+                    }
+                    lastL = samples[510];
+                    lastR = samples[511];
+                    filled = true;
+                } else {
+                    primed = false;
+                    ramp = 64;
+                    if (lastL != 0 || lastR != 0) {
+                        fadeOutBlock(samples, lastL, lastR);
+                    } else {
+                        fillZeroBlock(samples);
+                    }
+                    filled = true;
+                }
             }
         }
         if (!filled) {
-            for (uint32_t i = 0; i < 512; i++) {
-                samples[i] = 0;
+            if (lastL != 0 || lastR != 0) {
+                fadeOutBlock(samples, lastL, lastR);
+            } else {
+                fillZeroBlock(samples);
             }
         }
+
         const int32_t sent = sysSound(soundAudioOutput, static_cast<uint64_t>(port),
                                       reinterpret_cast<uintptr_t>(samples));
         if (sent < 0) {
