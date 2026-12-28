@@ -932,18 +932,31 @@ void drawEllipseRing(gfx::Shape &shape, float cx, float cy, float rx, float ry, 
         shape.drawEllipse({.x = cx - rx, .y = cy - ry, .width = rx * 2.0F, .height = ry * 2.0F}, color, alpha);
         return;
     }
-    constexpr int32_t segments = 56;
-    constexpr float twoPi = 6.28318530718F;
-    for (int32_t i = 0; i < segments; i++) {
-        const float a0 = (twoPi * static_cast<float>(i)) / static_cast<float>(segments);
-        const float a1 = (twoPi * static_cast<float>(i + 1)) / static_cast<float>(segments) + 0.004F;
-        const float c0 = __builtin_cosf(a0), s0 = __builtin_sinf(a0);
-        const float c1 = __builtin_cosf(a1), s1 = __builtin_sinf(a1);
-        const float points[] = {
+    constexpr int32_t points = 48;
+    /* Unit circle, to avoid a runtime dependency on libm in the freestanding core. */
+    static constexpr float circle[points * 2] = {
+    1.000000F, 0.000000F, 0.991445F, 0.130526F, 0.965926F, 0.258819F, 0.923880F, 0.382683F,
+    0.866025F, 0.500000F, 0.793353F, 0.608761F, 0.707107F, 0.707107F, 0.608761F, 0.793353F,
+    0.500000F, 0.866025F, 0.382683F, 0.923880F, 0.258819F, 0.965926F, 0.130526F, 0.991445F,
+    0.000000F, 1.000000F, -0.130526F, 0.991445F, -0.258819F, 0.965926F, -0.382683F, 0.923880F,
+    -0.500000F, 0.866025F, -0.608761F, 0.793353F, -0.707107F, 0.707107F, -0.793353F, 0.608761F,
+    -0.866025F, 0.500000F, -0.923880F, 0.382683F, -0.965926F, 0.258819F, -0.991445F, 0.130526F,
+    -1.000000F, 0.000000F, -0.991445F, -0.130526F, -0.965926F, -0.258819F, -0.923880F, -0.382683F,
+    -0.866025F, -0.500000F, -0.793353F, -0.608761F, -0.707107F, -0.707107F, -0.608761F, -0.793353F,
+    -0.500000F, -0.866025F, -0.382683F, -0.923880F, -0.258819F, -0.965926F, -0.130526F, -0.991445F,
+    -0.000000F, -1.000000F, 0.130526F, -0.991445F, 0.258819F, -0.965926F, 0.382683F, -0.923880F,
+    0.500000F, -0.866025F, 0.608761F, -0.793353F, 0.707107F, -0.707107F, 0.793353F, -0.608761F,
+    0.866025F, -0.500000F, 0.923880F, -0.382683F, 0.965926F, -0.258819F, 0.991445F, -0.130526F
+    };
+    for (int32_t i = 0; i < points; i++) {
+        const int32_t i1 = (i + 2) % points; /* half a step of overlap hides AA seams */
+        const float c0 = circle[i * 2], s0 = circle[i * 2 + 1];
+        const float c1 = circle[i1 * 2], s1 = circle[i1 * 2 + 1];
+        const float quad[] = {
             cx + (c0 * rx),      cy + (s0 * ry),      cx + (c1 * rx),      cy + (s1 * ry),
             cx + (c1 * innerX),  cy + (s1 * innerY),  cx + (c0 * innerX),  cy + (s0 * innerY),
         };
-        shape.drawPolygon(points, 4, color, alpha);
+        shape.drawPolygon(quad, 4, color, alpha);
     }
 }
 
@@ -1095,7 +1108,7 @@ class PhoneObjects {
                 appCanvas_.drawEllipse({.x = sideX[i] - 26.0F, .y = controlY - 26.0F, .width = 52.0F,
                                         .height = 52.0F},
                                        green, 0.16);
-                drawEllipseRing(appCanvas_, sideX[i], controlY, 26.0F, 26.0F, 1.8F, green, 0.95);
+                drawEllipseRing(appCanvas_, sideX[i], controlY, 26.0F, 26.0F, 1.8F, green, 1.0);
             }
         }
         const bool playFocused = focusRow == 0 && index == 2;
