@@ -57,6 +57,7 @@ struct PhoneHomeInfo {
 bool readPhoneHomeState(uint64_t rootObject, PhoneHomeInfo &out);
 void publishPhoneHomeState(bool homeValid, bool newsSelected);
 void updatePhoneStockLabel(uint64_t homeArray, bool hide);
+void updatePhoneStockIcon(uint64_t homeArray, bool hide);
 bool phoneNewsSelected();
 
 /* Whether our full Spotify app is open over the home screen. */

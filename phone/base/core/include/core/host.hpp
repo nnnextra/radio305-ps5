@@ -38,6 +38,9 @@ struct Host {
     /* scePadSetVibration in the game process, or nullptr. */
     int32_t (*padVibrate)(int32_t handle, const PadVibration *param);
 
+    /* libSceAudioOut / libkernel functions for the phone's own audio port. */
+    uint64_t systemSound[8];
+
     Picture header;
     Picture footer;
 

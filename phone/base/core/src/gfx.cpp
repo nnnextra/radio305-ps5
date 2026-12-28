@@ -51,6 +51,14 @@ void setMovie(void *context) {
     engine.context = context;
 }
 
+bool setVisibleRaw(uint64_t object, bool visible) {
+    if (!object || !engine.setMember) {
+        return false;
+    }
+    Value value(visible);
+    return engine.setMember(engine.context, object, "visible", &value, 0, 0) != 0;
+}
+
 /* --- Values ---------------------------------------------------------------------------------- */
 
 void Value::release() {

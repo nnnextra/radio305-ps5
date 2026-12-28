@@ -117,6 +117,32 @@ void putHost(const Game &game, const std::string &settings, const SharedMemory &
     if (vibrate == 0) {
         log("map: scePadSetVibration not found, the phone has no haptics");
     }
+    const char *const audioLibs[] = {"libSceAudioOut.sprx"};
+    const char *const kernelLibs[] = {"libkernel.sprx", "libkernel_sys.sprx"};
+    const auto findIn = [&](const char *const *libs, size_t count, const char *name,
+                            const char *nid) -> uint64_t {
+        for (size_t i = 0; i < count; i++) {
+            const uint64_t address = process.libraryFunction(libs[i], name, nid);
+            if (address != 0) {
+                return address;
+            }
+        }
+        return 0;
+    };
+    host->systemSound[0] = findIn(audioLibs, 1, "sceAudioOutInit", "JfEPXVxhFqA");
+    host->systemSound[1] = findIn(audioLibs, 1, "sceAudioOutOpen", "ekNvsT22rsY");
+    host->systemSound[2] = findIn(audioLibs, 1, "sceAudioOutOutput", "QOQtbeDqsT4");
+    host->systemSound[3] = findIn(audioLibs, 1, "sceAudioOutClose", "s1--uE9mBFw");
+    host->systemSound[4] = findIn(kernelLibs, 2, "scePthreadCreate", "6UgtwV+0zb4");
+    host->systemSound[5] = findIn(kernelLibs, 2, "scePthreadAttrInit", "nsYoNRywwNg");
+    host->systemSound[6] = findIn(kernelLibs, 2, "scePthreadAttrSetdetachstate", "-Wreprtu0Qs");
+    host->systemSound[7] = findIn(kernelLibs, 2, "sceKernelUsleep", "1jfXLRVzisc");
+    const bool soundThread = host->systemSound[1] && host->systemSound[2] && host->systemSound[3] &&
+                             host->systemSound[4] && host->systemSound[5] && host->systemSound[6] &&
+                             host->systemSound[7];
+    if (!soundThread) {
+        log("map: phone audio-out functions are incomplete");
+    }
     host->header = artwork::header;
     host->header.data = reinterpret_cast<const uint8_t *>(region + at.header);
     host->footer = artwork::footer;

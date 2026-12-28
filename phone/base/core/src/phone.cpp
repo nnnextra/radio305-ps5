@@ -2,6 +2,7 @@
 
 #include "core/host.hpp"
 #include "ol/game.hpp"
+#include "ol/gfx.hpp"
 #include "ol/log.hpp"
 #include "ol/memory.hpp"
 #include "ol/native.hpp"
@@ -388,6 +389,26 @@ void updatePhoneStockLabel(uint64_t homeArray, bool hide) {
     }
 }
 
+void updatePhoneStockIcon(uint64_t homeArray, bool hide) {
+    static uint64_t lastHomeArray;
+    static uint64_t hiddenObject;
+    if (!hide || !homeArray) {
+        return;
+    }
+    if (homeArray != lastHomeArray) {
+        lastHomeArray = homeArray;
+        hiddenObject = 0;
+    }
+    if (hiddenObject) {
+        return;
+    }
+    const uintptr_t app = memory::readPointer(homeArray + static_cast<uint64_t>(firstIcon + hijackAppIndex) * 16);
+    if (app && gfx::setVisibleRaw(app, false)) {
+        hiddenObject = app;
+        log("[ol] phone home: stock icon hidden");
+    }
+}
+
 void phoneRequestSound(uint32_t hash) {
     __atomic_store_n(&pendingSound, hash, __ATOMIC_RELEASE);
 }
@@ -468,8 +489,30 @@ struct RadioRequest {
 static_assert(__builtin_offsetof(RadioRequest, flags) == 0x2c, "radio request layout");
 
 constexpr uint32_t stationHash = 0xc93a6878u;
-constexpr uint64_t headphonesRequestRva = 0x6a02690ULL;
+constexpr uint64_t radioRequestRva = 0x69fe6a0ULL;
 constexpr uint64_t headphonesOnRva = 0x69fbe50ULL;
+
+constexpr uint64_t ringBlockOffset = 0x3F000;
+constexpr uint64_t ringStateOffset = 0x1000;
+constexpr uint64_t ringOffset = 0x4000;
+constexpr uint32_t ringFrames = 16384;
+constexpr uint32_t ringWposOffset = 0x24;
+
+enum SystemSoundIndex {
+    soundAudioInit = 0,
+    soundAudioOpen = 1,
+    soundAudioOutput = 2,
+    soundAudioClose = 3,
+    soundPthreadCreate = 4,
+    soundPthreadAttrInit = 5,
+    soundPthreadAttrDetach = 6,
+    soundUsleep = 7,
+};
+
+volatile uint32_t phoneAudioWanted;
+volatile uint32_t phoneAudioState; /* 0 idle, 1 opening, 2 running, 3 failed */
+volatile uint64_t phoneAudioBlock;
+uint32_t phoneAudioThreadStarted;
 
 template <typename Result, typename... Args>
 Result callGameNative(const Host *active, uint64_t rva, const Args &...args) {
@@ -485,18 +528,174 @@ bool headphonesOn(const Host *active) {
     return callGameNative<bool>(active, headphonesOnRva);
 }
 
-bool requestHeadphones(const Host *active, bool on) {
+bool requestRadio(const Host *active) {
     RadioRequest request = {};
     request.priority = 4;
-    request.station = on ? stationHash : 0;
-    request.power = static_cast<uint32_t>(on ? RadioRequest::Power::On : RadioRequest::Power::Off);
-    request.sound = static_cast<uint32_t>(on ? RadioRequest::Power::On : RadioRequest::Power::Off);
+    request.station = stationHash;
+    request.power = static_cast<uint32_t>(RadioRequest::Power::On);
+    request.sound = static_cast<uint32_t>(RadioRequest::Power::On);
     request.unknown1 = -1;
     request.unknown2 = -1;
     request.flags[0] = true;
     request.flags[3] = true;
     request.flags[4] = true;
-    return callGameNative<bool>(active, headphonesRequestRva, &request);
+    return callGameNative<bool>(active, radioRequestRva, &request);
+}
+
+int32_t sysSound(uint32_t index, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0, uint64_t e = 0,
+                 uint64_t f = 0) {
+    const Host *const active = host();
+    if (!active || index >= 8 || active->systemSound[index] == 0) {
+        return -1;
+    }
+    using Fn = int32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    return reinterpret_cast<Fn>(active->systemSound[index])(a, b, c, d, e, f);
+}
+
+bool audioThreadAvailable(const Host *active) {
+    if (!active) {
+        return false;
+    }
+    for (uint32_t i = 0; i < 7; i++) {
+        if (active->systemSound[i] == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void *phoneAudioThread(void *) {
+    static int16_t samples[256 * 2] __attribute__((aligned(64)));
+    int32_t port = -1;
+    uint32_t cursor = 0;
+    bool any = false;
+    for (;;) {
+        const bool wanted = __atomic_load_n(&phoneAudioWanted, __ATOMIC_ACQUIRE) != 0;
+        if (!wanted) {
+            if (port >= 0) {
+                (void)sysSound(soundAudioOutput, static_cast<uint64_t>(port));
+                (void)sysSound(soundAudioClose, static_cast<uint64_t>(port));
+                port = -1;
+                __atomic_store_n(&phoneAudioState, 0, __ATOMIC_RELEASE);
+            }
+            (void)sysSound(soundUsleep, 10000);
+            any = false;
+            continue;
+        }
+        if (port < 0) {
+            __atomic_store_n(&phoneAudioState, 1, __ATOMIC_RELEASE);
+            int32_t opened = sysSound(soundAudioOpen, 0xff, 0, 0, 256, 48000, 1);
+            if (opened < 0) {
+                (void)sysSound(soundAudioInit);
+                opened = sysSound(soundAudioOpen, 0xff, 0, 0, 256, 48000, 1);
+            }
+            if (opened < 0) {
+                __atomic_store_n(&phoneAudioState, 3, __ATOMIC_RELEASE);
+                (void)sysSound(soundUsleep, 20000);
+                continue;
+            }
+            port = opened;
+            any = false;
+            __atomic_store_n(&phoneAudioState, 2, __ATOMIC_RELEASE);
+        }
+        const uint64_t block = __atomic_load_n(&phoneAudioBlock, __ATOMIC_RELAXED);
+        bool haveBlock = false;
+        uint32_t wpos = 0;
+        if (block && memory::isReadable(static_cast<uintptr_t>(block), ringBlockOffset + 16)) {
+            uint64_t tag[2] = {};
+            if (memory::readBytes(static_cast<uintptr_t>(block + ringBlockOffset), tag, sizeof tag)) {
+                const char expected[8] = {'S', 'R', 'B', 'L', 'O', 'C', 'K', '1'};
+                haveBlock = __builtin_memcmp(tag, expected, 8) == 0 &&
+                            tag[1] == block;
+            }
+            if (haveBlock) {
+                wpos = *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(block + ringStateOffset +
+                                                                                       ringWposOffset));
+            }
+        }
+        bool filled = false;
+        if (haveBlock) {
+            if (!any) {
+                cursor = wpos;
+                any = true;
+            }
+            const int32_t available = static_cast<int32_t>(wpos - cursor);
+            if (available < 2400) {
+                if (available < -8192) {
+                    cursor = wpos;
+                }
+                /* Wait until a small lead has built up before playing. */
+            } else {
+                if (available > static_cast<int32_t>(ringFrames - 2048)) {
+                    cursor = wpos - 2400;
+                }
+                const auto *ring = reinterpret_cast<const volatile int16_t *>(static_cast<uintptr_t>(block + ringOffset));
+                const uint32_t pos = cursor & (ringFrames - 1);
+                for (uint32_t i = 0; i < 512; i++) {
+                    const uint32_t index = (pos * 2 + i) & ((ringFrames * 2) - 1);
+                    samples[i] = ring[index];
+                }
+                cursor += 256;
+                filled = true;
+            }
+        }
+        if (!filled) {
+            for (uint32_t i = 0; i < 512; i++) {
+                samples[i] = 0;
+            }
+        }
+        const int32_t sent = sysSound(soundAudioOutput, static_cast<uint64_t>(port),
+                                      reinterpret_cast<uintptr_t>(samples));
+        if (sent < 0) {
+            (void)sysSound(soundAudioClose, static_cast<uint64_t>(port));
+            port = -1;
+            __atomic_store_n(&phoneAudioState, 3, __ATOMIC_RELEASE);
+            (void)sysSound(soundUsleep, 20000);
+        }
+    }
+    return nullptr;
+}
+
+void ensurePhoneAudioThread(const Host *active) {
+    if (__atomic_load_n(&phoneAudioThreadStarted, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    if (!audioThreadAvailable(active)) {
+        return;
+    }
+    alignas(16) uint8_t attr[256] = {};
+    uint64_t thread = 0;
+    if (sysSound(soundPthreadAttrInit, reinterpret_cast<uintptr_t>(attr)) != 0) {
+        log("[ol] phone audio: pthread attr init failed");
+        return;
+    }
+    (void)sysSound(soundPthreadAttrDetach, reinterpret_cast<uintptr_t>(attr), 1);
+    const int32_t made = sysSound(soundPthreadCreate, reinterpret_cast<uintptr_t>(&thread),
+                                  reinterpret_cast<uintptr_t>(attr),
+                                  reinterpret_cast<uintptr_t>(&phoneAudioThread), 0,
+                                  reinterpret_cast<uintptr_t>("olPhoneAudio"));
+    if (made == 0) {
+        __atomic_store_n(&phoneAudioThreadStarted, 1, __ATOMIC_RELEASE);
+    } else {
+        log("[ol] phone audio: pthread create failed");
+    }
+}
+
+uint64_t radioMixerBlock() {
+    const uintptr_t slot = addresses::soundSlot.get();
+    if (!slot) {
+        return 0;
+    }
+    const uintptr_t block = memory::readPointer(slot);
+    if (!block || !memory::isReadable(block, ringBlockOffset + 16)) {
+        return 0;
+    }
+    uint64_t tag[2] = {};
+    if (!memory::readBytes(block + ringBlockOffset, tag, sizeof tag)) {
+        return 0;
+    }
+    const char expected[8] = {'S', 'R', 'B', 'L', 'O', 'C', 'K', '1'};
+    return __builtin_memcmp(tag, expected, 8) == 0 && tag[1] == block ? block : 0;
 }
 
 } // namespace
@@ -512,55 +711,93 @@ void phoneUpdateAudio(bool canRun) {
     if (!sameText(active->gameVersion, "01.003.001")) {
         return;
     }
-    static bool routeStarted;
-    static bool ownHeadphones;
-    static uint32_t lastLogged;
+    static bool inVehicleLatch;
+    static bool carTuned;
     static uint32_t lastRetryFrame;
+    static uint32_t lastState = 99;
+    static bool loggedCar;
 
     const bool app = phoneAppOpen() && isPhoneActive();
     const bool inVehicle = static_cast<bool>(Player::current().vehicle());
-    const bool wantOwn = app && !inVehicle;
-    if (wantOwn) {
-        if (!routeStarted) {
-            if (headphonesOn(active)) {
-                routeStarted = true;
-                ownHeadphones = false;
-            } else if (lastRetryFrame == 0 || frameNumber() - lastRetryFrame >= 30) {
-                lastRetryFrame = frameNumber();
-                if (requestHeadphones(active, true)) {
-                    routeStarted = true;
-                    ownHeadphones = true;
-                }
+    bool phoneSpeaker = false;
+    bool carRadio = false;
+    if (!app) {
+        inVehicleLatch = false;
+        carTuned = false;
+    } else if (inVehicle) {
+        if (!inVehicleLatch || (!carTuned && frameNumber() - lastRetryFrame >= 30)) {
+            inVehicleLatch = true;
+            lastRetryFrame = frameNumber();
+            const bool ok = requestRadio(active);
+            carTuned = ok;
+            carRadio = ok;
+            if (ok && !loggedCar) {
+                loggedCar = true;
+                log("[ol] phone audio: car radio tuned to Spotify");
             }
-        } else if (ownHeadphones && frameNumber() % 30 == 0 && !headphonesOn(active)) {
-            (void)requestHeadphones(active, true);
+        } else {
+            carRadio = carTuned;
         }
-    } else if (routeStarted) {
-        if (ownHeadphones) {
-            (void)requestHeadphones(active, false);
+    } else {
+        inVehicleLatch = false;
+        carTuned = false;
+        if (!audioThreadAvailable(active)) {
+            phoneSpeaker = false;
+        } else if (headphonesOn(active)) {
+            phoneSpeaker = false; /* the player already has headphones radio: keep full quality */
+        } else {
+            const uint64_t block = radioMixerBlock();
+            if (block) {
+                ensurePhoneAudioThread(active);
+                __atomic_store_n(&phoneAudioBlock, block, __ATOMIC_RELEASE);
+                phoneSpeaker = __atomic_load_n(&phoneAudioThreadStarted, __ATOMIC_ACQUIRE) != 0;
+            }
         }
-        routeStarted = false;
-        ownHeadphones = false;
     }
+    __atomic_store_n(&phoneAudioWanted, phoneSpeaker ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&active->shared->phone.speakerMode, phoneSpeaker ? 1u : 0u, __ATOMIC_RELEASE);
 
-    const uint32_t mode = routeStarted && ownHeadphones ? 1u : 0u;
-    __atomic_store_n(&active->shared->phone.speakerMode, mode, __ATOMIC_RELEASE);
-    if (mode != lastLogged || (app && !routeStarted && lastLogged != 2)) {
+    uint32_t state = 0;
+    if (!app) {
+        state = 0;
+    } else if (inVehicle) {
+        state = carRadio ? 4 : 5;
+    } else if (phoneSpeaker) {
+        const uint32_t audioState = __atomic_load_n(&phoneAudioState, __ATOMIC_ACQUIRE);
+        state = audioState == 3 ? 6 : 1;
+    } else if (headphonesOn(active)) {
+        state = 2;
+    } else {
+        state = 3;
+    }
+    if (state != lastState) {
         char line[128];
         TextWriter out(line);
-        if (!app) {
+        switch (state) {
+        case 0:
             out.append("[ol] phone audio: off (app closed)");
-        } else if (inVehicle) {
-            out.append("[ol] phone audio: off (in vehicle)");
-        } else if (!routeStarted) {
-            out.append("[ol] phone audio: request pending");
-        } else if (ownHeadphones) {
-            out.append("[ol] phone audio: phone speaker mode on");
-        } else {
+            break;
+        case 1:
+            out.append("[ol] phone audio: phone speaker audio out on");
+            break;
+        case 2:
             out.append("[ol] phone audio: headphones mode (full quality)");
+            break;
+        case 3:
+            out.append("[ol] phone audio: waiting for radio mixer");
+            break;
+        case 4:
+            out.append("[ol] phone audio: car radio route");
+            break;
+        case 5:
+            out.append("[ol] phone audio: car radio request pending");
+            break;
+        default:
+            out.append("[ol] phone audio: audio out port failed");
+            break;
         }
         log(out.text());
-        lastLogged = mode != 0 ? 1u : (app && !routeStarted ? 2u : 0u);
+        lastState = state;
     }
 }
 

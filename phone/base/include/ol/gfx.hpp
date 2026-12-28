@@ -43,6 +43,9 @@ void init();
 /* The movie that everything below works in. nullptr for none. */
 void setMovie(void *context);
 
+/* Sets "visible" on a display object pointer taken from the movie's own memory. */
+bool setVisibleRaw(uint64_t object, bool visible);
+
 /*
  * An object in the movie.
  *
