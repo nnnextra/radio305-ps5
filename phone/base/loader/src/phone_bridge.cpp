@@ -6,6 +6,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -146,6 +147,41 @@ void copyField(char *out, size_t capacity, const std::string &text) {
     out[size] = '\0';
 }
 
+uint64_t steadyMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+bool readWholeFile(const char *path, std::vector<uint8_t> &out) {
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    out.clear();
+    uint8_t buffer[16384];
+    for (;;) {
+        const ssize_t got = read(fd, buffer, sizeof buffer);
+        if (got == 0) {
+            break;
+        }
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return false;
+        }
+        out.insert(out.end(), buffer, buffer + got);
+        if (out.size() > (1u << 20)) {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+}
+
 std::string nameOf(const json &entity) {
     if (!entity.is_object()) {
         return {};
@@ -171,6 +207,7 @@ PhoneBridge::PhoneBridge(Process process, uint64_t phoneAddress) : process_(proc
 }
 
 PhoneBridge::~PhoneBridge() {
+    writeSpeakerModeFile(false);
     running_.store(false);
     {
         std::lock_guard<std::mutex> lock(sendMx_);
@@ -211,6 +248,10 @@ void PhoneBridge::publish() {
     writeField(offsetof(PhoneState, active), &state_.active, sizeof state_.active);
     writeField(offsetof(PhoneState, loggedIn), &state_.loggedIn, sizeof state_.loggedIn);
     writeField(offsetof(PhoneState, connected), &state_.connected, sizeof state_.connected);
+    writeField(offsetof(PhoneState, durationMs), &state_.durationMs, sizeof state_.durationMs);
+    writeField(offsetof(PhoneState, positionMs), &state_.positionMs, sizeof state_.positionMs);
+    writeField(offsetof(PhoneState, shuffle), &state_.shuffle, sizeof state_.shuffle);
+    writeField(offsetof(PhoneState, repeat), &state_.repeat, sizeof state_.repeat);
     writeField(offsetof(PhoneState, title), state_.title, sizeof state_.title);
     writeField(offsetof(PhoneState, artist), state_.artist, sizeof state_.artist);
     writeField(offsetof(PhoneState, album), state_.album, sizeof state_.album);
@@ -231,10 +272,107 @@ void PhoneBridge::sendCommand(const char *name) {
     sendRaw(std::string("{\"type\":\"command\",\"command\":\"") + name + "\"}");
 }
 
+void PhoneBridge::writeSpeakerModeFile(bool on) {
+    const int fd = open("/data/radio305/phone_mode", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return;
+    }
+    const char text[2] = {on ? '1' : '0', '\n'};
+    static_cast<void>(write(fd, text, sizeof text));
+    close(fd);
+}
+
+void PhoneBridge::pollSpeakerMode() {
+    const auto mode = process_.read<uint32_t>(phone_ + offsetof(PhoneBox, speakerMode));
+    const bool want = mode && *mode != 0;
+    const uint64_t now = steadyMs();
+    if ((want ? 1u : 0u) != writtenSpeakerMode_ || (want && now - lastSpeakerFileMs_ >= 1000)) {
+        writeSpeakerModeFile(want);
+        writtenSpeakerMode_ = want ? 1u : 0u;
+        lastSpeakerFileMs_ = now;
+    }
+}
+
+void PhoneBridge::pollCover() {
+    const uint64_t now = steadyMs();
+    if (now - lastCoverCheckMs_ < 250) {
+        return;
+    }
+    lastCoverCheckMs_ = now;
+    constexpr const char *path = "/data/radio305/phone_cover.rgba";
+    constexpr size_t expected = size_t{PhoneCover::maxWidth} * PhoneCover::maxHeight * 4;
+    struct stat info {};
+    const uint64_t stamp =
+        stat(path, &info) == 0 ? static_cast<uint64_t>(info.st_mtime) * 1000003ULL + static_cast<uint64_t>(info.st_size)
+                               : ~uint64_t{0};
+    if (stamp == coverStamp_) {
+        return;
+    }
+    coverStamp_ = stamp;
+    const uint64_t coverAddress = phone_ + offsetof(PhoneBox, cover);
+    auto writeU32 = [&](size_t offset, uint32_t value) {
+        const uint8_t bytes[4] = {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8),
+                                  static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24)};
+        static_cast<void>(process_.write(coverAddress + offset, Bytes{bytes, sizeof bytes}));
+    };
+    std::vector<uint8_t> bytes;
+    const bool ok = stat(path, &info) == 0 && static_cast<size_t>(info.st_size) == expected &&
+                    readWholeFile(path, bytes) && bytes.size() == expected;
+    if (!ok) {
+        if (coverActive_) {
+            uint32_t seq = coverSeq_ + 1;
+            if ((seq & 1U) == 0) {
+                seq++;
+            }
+            writeU32(offsetof(PhoneCover, seq), seq);
+            writeU32(offsetof(PhoneCover, width), 0);
+            writeU32(offsetof(PhoneCover, height), 0);
+            writeU32(offsetof(PhoneCover, seq), seq + 1);
+            coverSeq_ = seq + 1;
+            coverActive_ = false;
+        }
+        return;
+    }
+    uint32_t seq = coverSeq_ + 1;
+    if ((seq & 1U) == 0) {
+        seq++;
+    }
+    writeU32(offsetof(PhoneCover, seq), seq);
+    writeU32(offsetof(PhoneCover, width), static_cast<uint32_t>(PhoneCover::maxWidth));
+    writeU32(offsetof(PhoneCover, height), static_cast<uint32_t>(PhoneCover::maxHeight));
+    static_cast<void>(process_.write(coverAddress + offsetof(PhoneCover, pixels), Bytes{bytes.data(), bytes.size()}));
+    writeU32(offsetof(PhoneCover, seq), seq + 1);
+    coverSeq_ = seq + 1;
+    coverActive_ = true;
+}
+
 void PhoneBridge::pollCommands() {
     if (!phone_) {
         return;
     }
+    pollCover();
+    pollSpeakerMode();
+
+    {
+        std::lock_guard<std::mutex> lock(stateMx_);
+        const uint64_t now = steadyMs();
+        if (anchorSteadyMs_ != 0.0 && state_.status == 1 && positionSpeed_ > 0.0 && state_.durationMs > 0) {
+            double pos = anchorPositionMs_ + (static_cast<double>(now) - anchorSteadyMs_) * positionSpeed_;
+            if (pos < 0.0) {
+                pos = 0.0;
+            }
+            if (pos > static_cast<double>(state_.durationMs)) {
+                pos = static_cast<double>(state_.durationMs);
+            }
+            const uint32_t posMs = static_cast<uint32_t>(pos);
+            if (posMs != state_.positionMs && now - lastPositionPublishMs_ >= 100) {
+                state_.positionMs = posMs;
+                lastPositionPublishMs_ = now;
+                publish();
+            }
+        }
+    }
+
     const auto control = process_.read<PhoneControl>(phone_ + offsetof(PhoneBox, control));
     if (!control || control->seq == control->done || control->seq == 0) {
         return;
@@ -244,8 +382,14 @@ void PhoneBridge::pollCommands() {
     std::lock_guard<std::mutex> lock(stateMx_);
     switch (command) {
     case PhoneControl::Command::TogglePlay:
-        log("phone: sending ", state_.status == 1 ? "pause" : "play");
-        sendCommand(state_.status == 1 ? "pause" : "play");
+        if (!state_.active && state_.loggedIn) {
+            pendingPlay_ = state_.status != 1;
+            log("phone: sending activate (before play)");
+            sendCommand("activate");
+        } else {
+            log("phone: sending ", state_.status == 1 ? "pause" : "play");
+            sendCommand(state_.status == 1 ? "pause" : "play");
+        }
         break;
     case PhoneControl::Command::Next:
         log("phone: sending skip_next");
@@ -259,6 +403,56 @@ void PhoneBridge::pollCommands() {
         log("phone: sending ", state_.active ? "deactivate" : "activate");
         sendCommand(state_.active ? "deactivate" : "activate");
         break;
+    case PhoneControl::Command::ToggleShuffle: {
+        const bool enabled = state_.shuffle == 0;
+        log("phone: sending set_shuffle ", enabled ? "on" : "off");
+        sendRaw(std::string("{\"type\":\"command\",\"command\":\"set_shuffle\",\"enabled\":") +
+                (enabled ? "true" : "false") + "}");
+        state_.shuffle = enabled ? 1 : 0;
+        publish();
+        break;
+    }
+    case PhoneControl::Command::CycleRepeat: {
+        const uint32_t next = (state_.repeat + 1) % 3;
+        log("phone: sending repeat mode ", next);
+        if (next == 1) {
+            sendRaw("{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":false}");
+            sendRaw("{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":true}");
+        } else if (next == 2) {
+            sendRaw("{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":false}");
+            sendRaw("{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":true}");
+        } else {
+            sendRaw("{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":false}");
+            sendRaw("{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":false}");
+        }
+        state_.repeat = next;
+        publish();
+        break;
+    }
+    case PhoneControl::Command::SeekRelative: {
+        const int32_t delta = static_cast<int32_t>(control->value);
+        const uint64_t now = steadyMs();
+        double current = state_.positionMs;
+        if (anchorSteadyMs_ != 0.0 && positionSpeed_ > 0.0) {
+            current = anchorPositionMs_ + (static_cast<double>(now) - anchorSteadyMs_) * positionSpeed_;
+        }
+        double target = current + static_cast<double>(delta);
+        if (target < 0.0) {
+            target = 0.0;
+        }
+        if (state_.durationMs > 0 && target > static_cast<double>(state_.durationMs)) {
+            target = static_cast<double>(state_.durationMs);
+        }
+        const uint32_t targetMs = static_cast<uint32_t>(target);
+        log("phone: sending seek ", targetMs);
+        sendRaw("{\"type\":\"command\",\"command\":\"seek\",\"position_ms\":" + std::to_string(targetMs) + "}");
+        anchorPositionMs_ = target;
+        anchorSteadyMs_ = now;
+        state_.positionMs = targetMs;
+        lastPositionPublishMs_ = now;
+        publish();
+        break;
+    }
     case PhoneControl::Command::None:
         log("phone: command none");
         break;
@@ -301,6 +495,7 @@ void PhoneBridge::handle(const std::string &text) {
     }
 
     const json &state = message.contains("state") && message["state"].is_object() ? message["state"] : message;
+    const uint64_t now = steadyMs();
     if (state.contains("is_active") && state["is_active"].is_boolean()) {
         state_.active = state["is_active"].get<bool>() ? 1 : 0;
     }
@@ -328,27 +523,123 @@ void PhoneBridge::handle(const std::string &text) {
         const std::string album =
             parent.is_object() ? nameOf(parent.contains("entity") ? parent["entity"] : parent) : "";
         const std::string title = nameOf(item);
-        if (!title.empty() && title != state_.title) {
+        const bool changed = !title.empty() && title != state_.title;
+        if (changed) {
             log("phone: now playing: ", artists, " - ", title);
+            state_.durationMs = 0;
+            state_.positionMs = 0;
+            anchorPositionMs_ = 0.0;
+            anchorSteadyMs_ = 0.0;
+            positionSpeed_ = 0.0;
         }
         if (!title.empty()) {
             copyField(state_.title, sizeof state_.title, title);
             copyField(state_.artist, sizeof state_.artist, artists);
             copyField(state_.album, sizeof state_.album, album);
         }
+        auto readDuration = [](const json &obj) -> uint32_t {
+            if (obj.is_object() && obj.contains("duration_ms") && obj["duration_ms"].is_number()) {
+                const double value = obj["duration_ms"].get<double>();
+                if (value > 0.0) {
+                    return static_cast<uint32_t>(value);
+                }
+            }
+            return 0;
+        };
+        uint32_t duration = 0;
+        if (decorations.contains("playback")) {
+            duration = readDuration(decorations["playback"]);
+        }
+        if (duration == 0 && item.contains("playback")) {
+            duration = readDuration(item["playback"]);
+        }
+        if (duration == 0) {
+            duration = readDuration(item);
+        }
+        if (duration == 0 && state.contains("playback")) {
+            duration = readDuration(state["playback"]);
+        }
+        if (duration != 0) {
+            state_.durationMs = duration;
+        }
     }
     if (state.contains("status") && state["status"].is_string()) {
         const std::string status = state["status"].get<std::string>();
+        const uint32_t previous = state_.status;
         if (status == "playing") {
             state_.status = 1;
         } else if (status == "paused") {
             state_.status = 2;
         } else if (status == "idle") {
             state_.status = 3;
+        } else if (status == "buffering") {
+            state_.status = 0;
+        }
+        if (state_.status == 1 && previous != 1) {
+            if (anchorSteadyMs_ == 0.0) {
+                anchorPositionMs_ = state_.positionMs;
+                anchorSteadyMs_ = static_cast<double>(now);
+                positionSpeed_ = 1.0;
+            }
+        } else if (state_.status != 1 && anchorSteadyMs_ != 0.0) {
+            double pos = anchorPositionMs_ + (static_cast<double>(now) - anchorSteadyMs_) * positionSpeed_;
+            if (pos < 0.0) {
+                pos = 0.0;
+            }
+            if (state_.durationMs > 0 && pos > static_cast<double>(state_.durationMs)) {
+                pos = static_cast<double>(state_.durationMs);
+            }
+            anchorPositionMs_ = pos;
+            anchorSteadyMs_ = 0.0;
+            positionSpeed_ = 0.0;
+            state_.positionMs = static_cast<uint32_t>(pos);
         }
     }
+
+    const json *options = nullptr;
+    if (state.contains("options") && state["options"].is_object()) {
+        options = &state["options"];
+    } else if (message.contains("options") && message["options"].is_object()) {
+        options = &message["options"];
+    }
+    if (options) {
+        if (options->contains("shuffle") && (*options)["shuffle"].is_boolean()) {
+            state_.shuffle = (*options)["shuffle"].get<bool>() ? 1 : 0;
+        }
+        if (options->contains("repeat") && (*options)["repeat"].is_string()) {
+            const std::string repeat = (*options)["repeat"].get<std::string>();
+            state_.repeat = repeat == "context" ? 1 : (repeat == "track" ? 2 : 0);
+        }
+    }
+
+    const json &position = state.contains("position") && state["position"].is_object()
+                               ? state["position"]
+                               : (message.contains("position") && message["position"].is_object() ? message["position"]
+                                                                                                  : json());
+    if (position.is_object() && position.contains("position_ms") && position["position_ms"].is_number()) {
+        double pos = position["position_ms"].get<double>();
+        if (pos < 0.0) {
+            pos = 0.0;
+        }
+        if (state_.durationMs > 0 && pos > static_cast<double>(state_.durationMs)) {
+            pos = static_cast<double>(state_.durationMs);
+        }
+        const double speed =
+            position.contains("speed") && position["speed"].is_number() ? position["speed"].get<double>() : 0.0;
+        anchorPositionMs_ = pos;
+        anchorSteadyMs_ = static_cast<double>(now);
+        positionSpeed_ = speed > 0.0 ? speed : 0.0;
+        state_.positionMs = static_cast<uint32_t>(pos);
+        lastPositionPublishMs_ = now;
+    }
+
     state_.connected = 1;
     copyField(state_.message, sizeof state_.message, "");
+    if (state_.active && pendingPlay_) {
+        pendingPlay_ = false;
+        log("phone: device active, sending pending play");
+        sendCommand("play");
+    }
     publish();
 }
 

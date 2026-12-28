@@ -2,8 +2,12 @@
 
 #include "core/host.hpp"
 #include "ol/game.hpp"
+#include "ol/log.hpp"
 #include "ol/memory.hpp"
+#include "ol/native.hpp"
+#include "ol/player.hpp"
 #include "ol/text.hpp"
+#include "ol/vehicle.hpp"
 
 namespace ol {
 
@@ -14,6 +18,8 @@ uint32_t hiddenButtons;
 bool homeValidFlag;
 bool newsSelectedFlag;
 bool appOpenFlag;
+int32_t focusRow;
+int32_t focusIndex = 2;
 
 } // namespace
 
@@ -32,6 +38,10 @@ bool readPhoneView(PhoneView &out) {
         out.active = state.active;
         out.loggedIn = state.loggedIn;
         out.connected = state.connected;
+        out.durationMs = state.durationMs;
+        out.positionMs = state.positionMs;
+        out.shuffle = state.shuffle;
+        out.repeat = state.repeat;
         copyText(out.title, state.title);
         copyText(out.artist, state.artist);
         copyText(out.album, state.album);
@@ -45,13 +55,14 @@ bool readPhoneView(PhoneView &out) {
     return false;
 }
 
-void requestPhoneCommand(PhoneControl::Command command) {
+void requestPhoneCommand(PhoneControl::Command command, uint32_t value) {
     const Host *const active = host();
     if (!active || !active->shared) {
         return;
     }
     PhoneControl &control = active->shared->phone.control;
     const uint32_t seq = __atomic_load_n(&control.seq, __ATOMIC_RELAXED);
+    control.value = value;
     control.command = static_cast<uint32_t>(command);
     __atomic_store_n(&control.seq, seq + 1, __ATOMIC_RELEASE);
 }
@@ -78,7 +89,38 @@ bool phoneAppOpen() {
 }
 
 void setPhoneAppOpen(bool open) {
+    if (open) {
+        __atomic_store_n(&focusRow, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&focusIndex, 2, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&appOpenFlag, open, __ATOMIC_RELEASE);
+}
+
+int32_t phoneFocusRow() {
+    return __atomic_load_n(&focusRow, __ATOMIC_ACQUIRE);
+}
+
+int32_t phoneFocusIndex() {
+    return __atomic_load_n(&focusIndex, __ATOMIC_ACQUIRE);
+}
+
+uint32_t phoneCoverKey() {
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return 0;
+    }
+    const PhoneCover &cover = active->shared->phone.cover;
+    const uint32_t seq = __atomic_load_n(&cover.seq, __ATOMIC_ACQUIRE);
+    if (seq == 0 || (seq & 1U) != 0) {
+        return 0;
+    }
+    const uint32_t w = __atomic_load_n(&cover.width, __ATOMIC_ACQUIRE);
+    const uint32_t h = __atomic_load_n(&cover.height, __ATOMIC_ACQUIRE);
+    if (w == 0 || h == 0 || w > static_cast<uint32_t>(PhoneCover::maxWidth) ||
+        h > static_cast<uint32_t>(PhoneCover::maxHeight)) {
+        return 0;
+    }
+    return seq;
 }
 
 void publishPhoneHomeState(bool homeValid, bool newsSelected) {
@@ -405,6 +447,123 @@ void phoneServiceHaptic() {
     }
 }
 
+namespace {
+
+struct RadioRequest {
+    enum class Power : uint32_t { AsItIs = 0, On = 1, Off = 2 };
+
+    uint64_t scriptHeader;
+    uint32_t priority;
+    uint32_t station;
+    uint32_t tracks;
+    uint32_t source;
+    uint32_t track;
+    uint32_t power;
+    uint32_t sound;
+    int32_t unknown1;
+    int32_t unknown2;
+    bool flags[6];
+    uint8_t unknown3[2];
+};
+static_assert(__builtin_offsetof(RadioRequest, flags) == 0x2c, "radio request layout");
+
+constexpr uint32_t stationHash = 0xc93a6878u;
+constexpr uint64_t headphonesRequestRva = 0x6a02690ULL;
+constexpr uint64_t headphonesOnRva = 0x69fbe50ULL;
+
+template <typename Result, typename... Args>
+Result callGameNative(const Host *active, uint64_t rva, const Args &...args) {
+    auto *handler = reinterpret_cast<NativeHandler *>(static_cast<uintptr_t>(active->imageBase) + rva);
+    NativeCall call(args...);
+    call.run(handler);
+    if constexpr (!__is_same(Result, void)) {
+        return call.result<Result>();
+    }
+}
+
+bool headphonesOn(const Host *active) {
+    return callGameNative<bool>(active, headphonesOnRva);
+}
+
+bool requestHeadphones(const Host *active, bool on) {
+    RadioRequest request = {};
+    request.priority = 4;
+    request.station = on ? stationHash : 0;
+    request.power = static_cast<uint32_t>(on ? RadioRequest::Power::On : RadioRequest::Power::Off);
+    request.sound = static_cast<uint32_t>(on ? RadioRequest::Power::On : RadioRequest::Power::Off);
+    request.unknown1 = -1;
+    request.unknown2 = -1;
+    request.flags[0] = true;
+    request.flags[3] = true;
+    request.flags[4] = true;
+    return callGameNative<bool>(active, headphonesRequestRva, &request);
+}
+
+} // namespace
+
+void phoneUpdateAudio(bool canRun) {
+    if (!canRun) {
+        return;
+    }
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return;
+    }
+    if (!sameText(active->gameVersion, "01.003.001")) {
+        return;
+    }
+    static bool routeStarted;
+    static bool ownHeadphones;
+    static uint32_t lastLogged;
+    static uint32_t lastRetryFrame;
+
+    const bool app = phoneAppOpen() && isPhoneActive();
+    const bool inVehicle = static_cast<bool>(Player::current().vehicle());
+    const bool wantOwn = app && !inVehicle;
+    if (wantOwn) {
+        if (!routeStarted) {
+            if (headphonesOn(active)) {
+                routeStarted = true;
+                ownHeadphones = false;
+            } else if (lastRetryFrame == 0 || frameNumber() - lastRetryFrame >= 30) {
+                lastRetryFrame = frameNumber();
+                if (requestHeadphones(active, true)) {
+                    routeStarted = true;
+                    ownHeadphones = true;
+                }
+            }
+        } else if (ownHeadphones && frameNumber() % 30 == 0 && !headphonesOn(active)) {
+            (void)requestHeadphones(active, true);
+        }
+    } else if (routeStarted) {
+        if (ownHeadphones) {
+            (void)requestHeadphones(active, false);
+        }
+        routeStarted = false;
+        ownHeadphones = false;
+    }
+
+    const uint32_t mode = routeStarted && ownHeadphones ? 1u : 0u;
+    __atomic_store_n(&active->shared->phone.speakerMode, mode, __ATOMIC_RELEASE);
+    if (mode != lastLogged || (app && !routeStarted && lastLogged != 2)) {
+        char line[128];
+        TextWriter out(line);
+        if (!app) {
+            out.append("[ol] phone audio: off (app closed)");
+        } else if (inVehicle) {
+            out.append("[ol] phone audio: off (in vehicle)");
+        } else if (!routeStarted) {
+            out.append("[ol] phone audio: request pending");
+        } else if (ownHeadphones) {
+            out.append("[ol] phone audio: phone speaker mode on");
+        } else {
+            out.append("[ol] phone audio: headphones mode (full quality)");
+        }
+        log(out.text());
+        lastLogged = mode != 0 ? 1u : (app && !routeStarted ? 2u : 0u);
+    }
+}
+
 uint32_t phonePadInput(uint32_t held) {
     static uint32_t previousHeld;
     const uint32_t pressed = held & ~previousHeld;
@@ -416,26 +575,90 @@ uint32_t phonePadInput(uint32_t held) {
         return 0;
     }
     if (phoneAppOpen()) {
-        if ((pressed & buttons::triangle) != 0) {
+        int32_t row = __atomic_load_n(&focusRow, __ATOMIC_RELAXED);
+        int32_t index = __atomic_load_n(&focusIndex, __ATOMIC_RELAXED);
+        uint32_t sound = 0;
+        uint32_t haptic = 0;
+        if ((pressed & buttons::padLeft) != 0) {
+            if (row == 0) {
+                index = (index + 4) % 5;
+            } else {
+                requestPhoneCommand(PhoneControl::Command::SeekRelative, static_cast<uint32_t>(-10000));
+            }
+            sound = 0x5e1d47a4u;
+            haptic = 90;
+        } else if ((pressed & buttons::padRight) != 0) {
+            if (row == 0) {
+                index = (index + 1) % 5;
+            } else {
+                requestPhoneCommand(PhoneControl::Command::SeekRelative, 10000u);
+            }
+            sound = 0x5e1d47a4u;
+            haptic = 90;
+        } else if ((pressed & buttons::padUp) != 0) {
+            row = 0;
+            sound = 0x5e1d47a4u;
+            haptic = 80;
+        } else if ((pressed & buttons::padDown) != 0) {
+            row = 1;
+            sound = 0x5e1d47a4u;
+            haptic = 80;
+        } else if ((pressed & buttons::cross) != 0) {
+            if (row == 0) {
+                switch (index) {
+                case 0:
+                    requestPhoneCommand(PhoneControl::Command::ToggleShuffle);
+                    break;
+                case 1:
+                    requestPhoneCommand(PhoneControl::Command::Previous);
+                    break;
+                case 2:
+                    requestPhoneCommand(PhoneControl::Command::TogglePlay);
+                    break;
+                case 3:
+                    requestPhoneCommand(PhoneControl::Command::Next);
+                    break;
+                default:
+                    requestPhoneCommand(PhoneControl::Command::CycleRepeat);
+                    break;
+                }
+                haptic = 140;
+            } else {
+                haptic = 80;
+            }
+            sound = 0x45021b6fu;
+        } else if ((pressed & buttons::triangle) != 0) {
             requestPhoneCommand(PhoneControl::Command::TogglePlay);
-            phoneRequestSound(0x5e1d47a4u);
-            phoneRequestHaptic(100);
+            sound = 0x5e1d47a4u;
+            haptic = 100;
         } else if ((pressed & buttons::square) != 0) {
             requestPhoneCommand(PhoneControl::Command::ToggleConnect);
-            phoneRequestSound(0x5e1d47a4u);
-            phoneRequestHaptic(100);
-        } else if ((pressed & buttons::padLeft) != 0) {
+            sound = 0x5e1d47a4u;
+            haptic = 100;
+        } else if ((pressed & buttons::l1) != 0) {
             requestPhoneCommand(PhoneControl::Command::Previous);
-            phoneRequestSound(0x5e1d47a4u);
-            phoneRequestHaptic(100);
-        } else if ((pressed & buttons::padRight) != 0) {
+            sound = 0x5e1d47a4u;
+            haptic = 100;
+        } else if ((pressed & buttons::r1) != 0) {
             requestPhoneCommand(PhoneControl::Command::Next);
-            phoneRequestSound(0x5e1d47a4u);
-            phoneRequestHaptic(100);
+            sound = 0x5e1d47a4u;
+            haptic = 100;
         } else if ((pressed & buttons::circle) != 0) {
             setPhoneAppOpen(false);
-            phoneRequestSound(0x37418674u);
-            phoneRequestHaptic(90);
+            sound = 0x37418674u;
+            haptic = 90;
+        }
+        if (row != __atomic_load_n(&focusRow, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&focusRow, row, __ATOMIC_RELEASE);
+        }
+        if (index != __atomic_load_n(&focusIndex, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&focusIndex, index, __ATOMIC_RELEASE);
+        }
+        if (sound != 0) {
+            phoneRequestSound(sound);
+        }
+        if (haptic != 0) {
+            phoneRequestHaptic(haptic);
         }
         return buttons::padUp | buttons::padDown | buttons::padLeft | buttons::padRight | buttons::cross |
                buttons::triangle | buttons::square | buttons::circle | buttons::l1 | buttons::r1;

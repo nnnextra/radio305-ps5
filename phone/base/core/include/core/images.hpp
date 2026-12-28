@@ -12,6 +12,7 @@ namespace urls {
 inline constexpr char header[] = "img://0/1869375489";
 inline constexpr char footer[] = "img://0/1869375490";
 inline constexpr char blur[] = "img://0/1869375491"; /* the blurred scene */
+inline constexpr char cover[] = "img://0/1869375492"; /* the phone's album art */
 
 } // namespace urls
 

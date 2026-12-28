@@ -26,6 +26,9 @@ class PhoneBridge {
     void sendRaw(const std::string &payload);
     void publish();
     void resetState();
+    void pollCover();
+    void pollSpeakerMode();
+    void writeSpeakerModeFile(bool on);
 
     Process process_;
     uint64_t phone_;
@@ -35,6 +38,17 @@ class PhoneBridge {
     std::mutex sendMx_;
     int fd_ = -1;
     PhoneState state_{};
+    uint64_t lastCoverCheckMs_ = 0;
+    uint64_t coverStamp_ = ~uint64_t{0};
+    uint32_t coverSeq_ = 0;
+    bool coverActive_ = false;
+    uint64_t lastSpeakerFileMs_ = 0;
+    uint32_t writtenSpeakerMode_ = 0xFFFFFFFFu;
+    double anchorPositionMs_ = 0.0;
+    double anchorSteadyMs_ = 0.0;
+    double positionSpeed_ = 0.0;
+    uint64_t lastPositionPublishMs_ = 0;
+    bool pendingPlay_ = false;
 };
 
 } // namespace ol::loader

@@ -94,6 +94,58 @@ void *newImage(const Picture &picture) {
     return image;
 }
 
+void *newCoverImage() {
+    const Host *const active = host();
+    if (!active || !active->shared) {
+        return nullptr;
+    }
+    const PhoneCover &cover = active->shared->phone.cover;
+    const uint32_t before = __atomic_load_n(&cover.seq, __ATOMIC_ACQUIRE);
+    if (before == 0 || (before & 1U) != 0) {
+        return nullptr;
+    }
+    const uint32_t width = __atomic_load_n(&cover.width, __ATOMIC_ACQUIRE);
+    const uint32_t height = __atomic_load_n(&cover.height, __ATOMIC_ACQUIRE);
+    if (width == 0 || height == 0 || width > static_cast<uint32_t>(PhoneCover::maxWidth) ||
+        height > static_cast<uint32_t>(PhoneCover::maxHeight)) {
+        return nullptr;
+    }
+    ImageSize size = {.width = width, .height = height};
+    void *image = addresses::gfxCreateImage.function<CreateImage>()(1, 1, &size, 0, 0, 0);
+    if (!image) {
+        return nullptr;
+    }
+    const auto *texture = reinterpret_cast<const void *>(field(image, values::imageTexture));
+    if (!texture) {
+        releaseImage(image);
+        return nullptr;
+    }
+    const uint64_t pitch = field(texture, values::texturePitch);
+    auto *data = reinterpret_cast<uint8_t *>(field(texture, values::textureData));
+    if (__builtin_memcmp(texture, &size, sizeof size) != 0 || !data || pitch < uint64_t{width} * 4 ||
+        field(texture, values::textureSize) < pitch * height) {
+        releaseImage(image);
+        return nullptr;
+    }
+    constexpr uint64_t sourcePitch = uint64_t{PhoneCover::maxWidth} * 4;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *source = cover.pixels + (uint64_t{y} * sourcePitch);
+        uint8_t *pixel = data + (uint64_t{y} * pitch);
+        for (uint32_t x = 0; x < width; x++, pixel += 4, source += 4) {
+            pixel[0] = source[0];
+            pixel[1] = source[1];
+            pixel[2] = source[2];
+            pixel[3] = 255;
+        }
+    }
+    const uint32_t after = __atomic_load_n(&cover.seq, __ATOMIC_ACQUIRE);
+    if (before != after) {
+        releaseImage(image);
+        return nullptr;
+    }
+    return image;
+}
+
 /* Whether we hold one of the game's blur requests. */
 bool blurWanted;
 
@@ -124,6 +176,9 @@ void *createImage(const void *creator, const void *args, const void *url) {
     const auto *text = reinterpret_cast<const char *>(string + values::stringText.get());
     if (sameText(text, urls::blur)) {
         return blurredScene(creator, args);
+    }
+    if (sameText(text, urls::cover)) {
+        return newCoverImage();
     }
     const Picture picture = pictureAt(text);
     return isUsable(picture) ? newImage(picture) : nullptr;

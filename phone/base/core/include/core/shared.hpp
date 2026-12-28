@@ -17,6 +17,10 @@ struct PhoneState {
     uint32_t active;    /* active Spotify Connect device */
     uint32_t loggedIn;
     uint32_t connected; /* WebSocket to Soloist is up */
+    uint32_t durationMs;
+    uint32_t positionMs;
+    uint32_t shuffle;
+    uint32_t repeat; /* 0 off, 1 context, 2 track */
     char title[textSize];
     char artist[textSize];
     char album[textSize];
@@ -26,16 +30,39 @@ struct PhoneState {
 
 /* Commands the core asks the loader to send to Soloist. */
 struct PhoneControl {
-    enum class Command : uint32_t { None = 0, TogglePlay = 1, Next = 2, Previous = 3, ToggleConnect = 4 };
+    enum class Command : uint32_t {
+        None = 0,
+        TogglePlay = 1,
+        Next = 2,
+        Previous = 3,
+        ToggleConnect = 4,
+        ToggleShuffle = 5,
+        CycleRepeat = 6,
+        SeekRelative = 7,
+    };
 
     uint32_t command;
     uint32_t seq;  /* core increments after writing the command */
     uint32_t done; /* loader writes the seq it handled */
+    uint32_t value; /* signed milliseconds for SeekRelative */
+};
+
+/* Album art the Radio 305 process wrote to /data/radio305/phone_cover.rgba. */
+struct PhoneCover {
+    static constexpr int32_t maxWidth = 256;
+    static constexpr int32_t maxHeight = 256;
+
+    uint32_t seq; /* even when stable; odd while the loader writes */
+    uint32_t width;
+    uint32_t height;
+    uint8_t pixels[maxWidth * maxHeight * 4];
 };
 
 struct PhoneBox {
     PhoneState state;
     PhoneControl control;
+    uint32_t speakerMode; /* 1 while the player hears Spotify through the phone speaker */
+    PhoneCover cover;
 };
 
 /*

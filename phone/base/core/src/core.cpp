@@ -269,6 +269,7 @@ void runFrame() {
     updateKeyboard();
     phonePlayPendingSound();
     phoneServiceHaptic();
+    phoneUpdateAudio(isInPlay() && !isGamePaused());
 
 
     /* The open menu takes over the controller, so it may only be open while it is on screen. */

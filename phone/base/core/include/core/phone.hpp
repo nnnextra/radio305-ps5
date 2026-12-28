@@ -11,6 +11,10 @@ struct PhoneView {
     uint32_t active;
     uint32_t loggedIn;
     uint32_t connected;
+    uint32_t durationMs;
+    uint32_t positionMs;
+    uint32_t shuffle;
+    uint32_t repeat;
     char title[PhoneState::textSize];
     char artist[PhoneState::textSize];
     char album[PhoneState::textSize];
@@ -19,7 +23,7 @@ struct PhoneView {
 };
 
 bool readPhoneView(PhoneView &out);
-void requestPhoneCommand(PhoneControl::Command command);
+void requestPhoneCommand(PhoneControl::Command command, uint32_t value = 0);
 
 /* Render thread: the phone movie is on screen this frame. */
 void notePhoneRendered();
@@ -65,5 +69,15 @@ void phonePlayPendingSound();
 void phoneNotePadHandle(int32_t handle, uint32_t held);
 void phoneRequestHaptic(uint32_t strength);
 void phoneServiceHaptic();
+
+/* Focus inside the full Spotify app (nav + render). */
+int32_t phoneFocusRow();
+int32_t phoneFocusIndex();
+
+/* Album art sequence; 0 when there is none. */
+uint32_t phoneCoverKey();
+
+/* Script thread: keeps the game's portable radio route in step with the phone app. */
+void phoneUpdateAudio(bool canRun);
 
 } // namespace ol
