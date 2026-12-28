@@ -1196,12 +1196,10 @@ class PhoneObjects {
   private:
     bool build() {
         if (!root_.openRoot() || !appCanvas_.create(root_) || !tileCanvas_.create(root_) || !cover_.create(root_) ||
-            !shadow_.create() || !appBrand_.create(root_, shadow_) || !appStatus_.create(root_, shadow_) ||
-            !appTitle_.create(root_, shadow_) || !appArtist_.create(root_, shadow_) ||
-            !appSub_.create(root_, shadow_) || !appElapsed_.create(root_, shadow_) ||
-            !appDuration_.create(root_, shadow_) || !appHint_.create(root_, shadow_) ||
-            !navHome_.create(root_, shadow_) || !navSearch_.create(root_, shadow_) ||
-            !navLibrary_.create(root_, shadow_) || !tileLabel_.create(root_, shadow_)) {
+            !appBrand_.createPlain(root_) || !appStatus_.createPlain(root_) || !appTitle_.createPlain(root_) ||
+            !appArtist_.createPlain(root_) || !appSub_.createPlain(root_) || !appElapsed_.createPlain(root_) ||
+            !appDuration_.createPlain(root_) || !appHint_.createPlain(root_) || !navHome_.createPlain(root_) ||
+            !navSearch_.createPlain(root_) || !navLibrary_.createPlain(root_) || !tileLabel_.createPlain(root_)) {
             log("[ol] gfx phone ui failed");
             return false;
         }
@@ -1214,7 +1212,6 @@ class PhoneObjects {
     gfx::Shape appCanvas_;
     gfx::Shape tileCanvas_;
     gfx::Image cover_;
-    gfx::TextShadow shadow_;
     gfx::Text appBrand_;
     gfx::Text appStatus_;
     gfx::Text appTitle_;

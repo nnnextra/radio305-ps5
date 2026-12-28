@@ -218,6 +218,7 @@ class TextShadow {
 class Text : public Object {
   public:
     bool create(const Object &parent, const TextShadow &shadow);
+    bool createPlain(const Object &parent);
     void place(const char *html, const Box &box, bool visible = true) const;
 
     /* Of the text itself, not of its box. */

@@ -295,7 +295,7 @@ bool TextShadow::create() {
            filters_.call("push", shadow_);
 }
 
-bool Text::create(const Object &parent, const TextShadow &shadow) {
+bool Text::createPlain(const Object &parent) {
     if (!Object::create("flash.text.TextField")) {
         return false;
     }
@@ -305,7 +305,11 @@ bool Text::create(const Object &parent, const TextShadow &shadow) {
     set("selectable", false);
     set("mouseEnabled", false);
     setVisible(false);
-    if (!parent.addChild(*this)) {
+    return parent.addChild(*this);
+}
+
+bool Text::create(const Object &parent, const TextShadow &shadow) {
+    if (!createPlain(parent)) {
         return false;
     }
     set("filters", shadow.filters_);
