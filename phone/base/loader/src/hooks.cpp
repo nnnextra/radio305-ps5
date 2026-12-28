@@ -84,6 +84,7 @@ struct Slots {
     Slot render;
     Slot image;
     Slot sound;
+    bool soundHook;
 };
 
 std::optional<Slots> readSlots(const Game &game) {
@@ -92,7 +93,7 @@ std::optional<Slots> readSlots(const Game &game) {
     const std::optional<Slot> image = readSlot(game, "image", addresses::imageSlot);
     const std::optional<Slot> sound = readSlot(game, "sound", addresses::soundSlot);
     if (!pad || !render || !image || !sound || !isExpected(game, *render, addresses::acquireRoutine) ||
-        !isExpected(game, *image, addresses::imageRoutine) || !isExpected(game, *sound, addresses::soundRoutine)) {
+        !isExpected(game, *image, addresses::imageRoutine)) {
         return std::nullopt;
     }
     if (!isImportLoaded(pad->routine, game.base, game.address(addresses::padStub))) {
@@ -102,7 +103,13 @@ std::optional<Slots> readSlots(const Game &game) {
     if (isInImage(game.base, pad->routine)) {
         log("hooks: another tool reads the controller at ", Hex{pad->routine}, ", it stays in use");
     }
-    return Slots{.pad = *pad, .render = *render, .image = *image, .sound = *sound};
+    /* Radio 305 replaces the sound slot with its own mixer. The phone app does not use the music player, so leave it
+     * alone instead of refusing to start. */
+    const bool soundHook = isExpected(game, *sound, addresses::soundRoutine);
+    if (!soundHook) {
+        log("hooks: the sound slot is held by another tool at ", Hex{sound->routine}, "; skipping the music hook");
+    }
+    return Slots{.pad = *pad, .render = *render, .image = *image, .sound = *sound, .soundHook = soundHook};
 }
 
 void undo(const Process &process, const std::vector<Patch> &patches, size_t count) {
@@ -169,14 +176,16 @@ bool installHooks(const Game &game, const LoadedCore &core) {
 
     TrampolineWriter trampolines(core.trampolines);
     const uint64_t frameTarget = trampolines.add(frameTrampoline(lockAcquire, core.tick));
-    const std::vector<Patch> patches = {
+    std::vector<Patch> patches = {
         frame->patchTo(frameTarget),
         secondFrame->patchTo(frameTarget),
         slots->pad.patchTo(trampolines.add(padTrampoline(slots->pad.routine, core.pad))),
         slots->render.patchTo(trampolines.add(renderTrampoline(slots->render.routine, core.render))),
         slots->image.patchTo(trampolines.add(imageTrampoline(slots->image.routine, core.image))),
-        slots->sound.patchTo(trampolines.add(soundTrampoline(slots->sound.routine, core.sound))),
     };
+    if (slots->soundHook) {
+        patches.push_back(slots->sound.patchTo(trampolines.add(soundTrampoline(slots->sound.routine, core.sound))));
+    }
     if (!trampolines.write(game.process)) {
         log("hooks: could not write the trampolines");
         return false;
@@ -205,13 +214,15 @@ bool installDataHooks(const Game &game, const LoadedCore &core) {
     TrampolineWriter trampolines(core.trampolines);
     /* The scripts come last, as the menu does nothing without them. Like the others, the tick comes after the routine
      * and leaves its result alone. */
-    const std::array<Change, 5> changes = {{
+    std::vector<Change> changes = {{
         {slots->render, trampolines.add(renderTrampoline(slots->render.routine, core.render))},
         {slots->image, trampolines.add(imageTrampoline(slots->image.routine, core.image))},
-        {slots->sound, trampolines.add(soundTrampoline(slots->sound.routine, core.sound))},
-        {slots->pad, trampolines.add(padTrampoline(slots->pad.routine, core.pad))},
-        {*script, trampolines.add(renderTrampoline(script->routine, core.tick))},
     }};
+    if (slots->soundHook) {
+        changes.push_back({slots->sound, trampolines.add(soundTrampoline(slots->sound.routine, core.sound))});
+    }
+    changes.push_back({slots->pad, trampolines.add(padTrampoline(slots->pad.routine, core.pad))});
+    changes.push_back({*script, trampolines.add(renderTrampoline(script->routine, core.tick))});
     if (!trampolines.write(process) || !process.makeRunnable(core.trampolines, core.codeSize)) {
         log("hooks: could not make the core run");
         return false;
