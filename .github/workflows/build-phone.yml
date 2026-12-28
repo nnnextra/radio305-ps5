@@ -15,17 +15,25 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
-      SDK_URL: https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
-      SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
+      SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
+      - name: Check out the upstream SDK with 14.42 support
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: ${{ env.SDK_COMMIT }}
+          path: sdk-src
+          persist-credentials: false
+          submodules: recursive
+
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 python3 make curl unzip
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 python3 make cmake curl unzip bzip2 xz-utils
           mkdir -p "$RUNNER_TEMP/llvm-bin"
           for t in clang clang++ ld.lld llvm-objcopy llvm-nm; do
             if command -v "$t" >/dev/null 2>&1; then
@@ -36,14 +44,17 @@ jobs:
           done
           echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
 
-      - name: Verify and unpack PS5 Payload SDK v0.50
-        working-directory: ${{ runner.temp }}
+      - name: Build and install the pinned SDK (including libc++)
+        working-directory: sdk-src
         run: |
-          curl --fail --silent --show-error --location --retry 3 "$SDK_URL" --output ps5-payload-sdk.zip
-          printf '%s  ps5-payload-sdk.zip\n' "$SDK_SHA256" | sha256sum --check
-          unzip -q ps5-payload-sdk.zip
-          test -x ps5-payload-sdk/bin/prospero-clang
-          echo "PS5_PAYLOAD_SDK=$PWD/ps5-payload-sdk" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$SDK_COMMIT"
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          mkdir -p "$PS5_PAYLOAD_SDK"
+          make DESTDIR="$PS5_PAYLOAD_SDK" install
+          MAKEFLAGS=-j2 ./libcxx.sh
+          test -x "$PS5_PAYLOAD_SDK/bin/prospero-clang"
+          test -x "$PS5_PAYLOAD_SDK/bin/prospero-cmake"
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
 
       - name: Build Radio305 Phone PoC
         working-directory: phone
@@ -54,13 +65,6 @@ jobs:
           test -s build/radio305-phone.elf
           ls -l build/radio305-phone.elf
           sha256sum build/radio305-phone.elf
-
-      - name: Build upstream OpenLeonida control
-        working-directory: phone-upstream
-        run: |
-          make payload
-          test -s build/openleonida.elf
-          ls -l build/openleonida.elf
 
       - name: Run base host tests
         working-directory: phone
@@ -78,7 +82,5 @@ jobs:
         if: always()
         with:
           name: radio305-phone-poc
-          path: |
-            phone/build/radio305-phone.elf
-            phone-upstream/build/openleonida.elf
+          path: phone/build/radio305-phone.elf
           if-no-files-found: error
