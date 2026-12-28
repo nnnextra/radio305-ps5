@@ -3353,16 +3353,16 @@ jobs:
            // Exposed for tests: centre-crop + area-average/bilinear resample of RGBA pixels.
            void squareResample(const uint8_t* src, int w, int h, uint8_t* dst, int out);
           diff --git a/src/audio/leveler.hpp b/src/audio/leveler.hpp
-          index 4b628f2..d6a71de 100644
+          index 4b628f2..c781e78 100644
           --- a/src/audio/leveler.hpp
           +++ b/src/audio/leveler.hpp
-          @@ -116,4 +116,46 @@ inline void Leveler::setBassDb(float db) {
+          @@ -116,4 +116,48 @@ inline void Leveler::setBassDb(float db) {
              bassActive_ = true;
            }
            
           +
-          +// Makes the same stream sound like a small phone speaker: band-limited (tinny), quieter and
-          +// smoothly cross-faded so opening/closing the phone app does not click.
+          +// Makes the same stream sound like a small phone speaker: folded to mono, band-limited,
+          +// softly saturated and quieter, with a short cross-fade so toggling does not click.
           +class PhoneSpeaker {
           + public:
           +  void setEnabled(bool on) { enabled_ = on; }
@@ -3373,38 +3373,40 @@ jobs:
           +    constexpr float mixStep = 0.001041f;  // ~20 ms at 48 kHz
           +    for (size_t i = 0; i < frames; ++i) {
           +      mix_ += (target - mix_) * mixStep;
-          +      for (int c = 0; c < 2; ++c) {
-          +        const float dry = float(s[i * 2 + c]);
-          +        hp1_[c] += hpA * (dry - hp1_[c]);
-          +        float v = dry - hp1_[c];
-          +        hp2_[c] += hpA * (v - hp2_[c]);
-          +        v -= hp2_[c];
-          +        lp1_[c] += lpA * (v - lp1_[c]);
-          +        lp2_[c] += lpA * (lp1_[c] - lp2_[c]);
-          +        const float wet = lp2_[c] * kGain;
-          +        const float out = dry + (wet - dry) * mix_;
-          +        s[i * 2 + c] = int16_t(std::clamp(out, -32768.0f, 32767.0f));
-          +      }
+          +      const float l = float(s[i * 2]);
+          +      const float r = float(s[i * 2 + 1]);
+          +      const float mono = 0.5f * (l + r);
+          +      hp1_ += hpA * (mono - hp1_);
+          +      float v = mono - hp1_;
+          +      hp2_ += hpA * (v - hp2_);
+          +      v -= hp2_;
+          +      lp1_ += lpA * (v - lp1_);
+          +      lp2_ += lpA * (lp1_ - lp2_);
+          +      float wet = lp2_ * kGain;
+          +      const float a = wet < 0.0f ? -wet : wet;
+          +      if (a > kKnee) wet = (wet < 0.0f ? -1.0f : 1.0f) * (kKnee + (a - kKnee) * 0.35f);
+          +      s[i * 2] = int16_t(std::clamp(l + (wet - l) * mix_, -32768.0f, 32767.0f));
+          +      s[i * 2 + 1] = int16_t(std::clamp(r + (wet - r) * mix_, -32768.0f, 32767.0f));
           +    }
           +    if (!enabled_ && mix_ < 0.0005f) {
           +      mix_ = 0.0f;
-          +      for (int c = 0; c < 2; ++c) hp1_[c] = hp2_[c] = lp1_[c] = lp2_[c] = 0.0f;
+          +      hp1_ = hp2_ = lp1_ = lp2_ = 0.0f;
           +    }
           +  }
           +
           + private:
-          +  static constexpr float hpA = 0.06945f;  // one-pole high-pass ~550 Hz at 48 kHz
-          +  static constexpr float lpA = 0.392f;    // one-pole low-pass ~3.8 kHz at 48 kHz
-          +  static constexpr float kGain = 0.30f;   // about -10.5 dB before the normal leveler
+          +  static constexpr float hpA = 0.0755f;   // one-pole high-pass ~600 Hz at 48 kHz
+          +  static constexpr float lpA = 0.3507f;   // one-pole low-pass ~3.3 kHz at 48 kHz
+          +  static constexpr float kGain = 0.42f;   // about -7.5 dB before the normal leveler
+          +  static constexpr float kKnee = 14000.0f;
           +  bool enabled_ = false;
           +  float mix_ = 0.0f;
-          +  float hp1_[2] = {0.0f, 0.0f}, hp2_[2] = {0.0f, 0.0f};
-          +  float lp1_[2] = {0.0f, 0.0f}, lp2_[2] = {0.0f, 0.0f};
+          +  float hp1_ = 0.0f, hp2_ = 0.0f, lp1_ = 0.0f, lp2_ = 0.0f;
           +};
           +
            }  // namespace sr
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 6e4d36d..da80367 100644
+          index 6e4d36d..d331d33 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -10,6 +10,7 @@
@@ -3415,7 +3417,21 @@ jobs:
            
            #include "../art/bc7.hpp"
            #include "../art/bc1.hpp"
-          @@ -496,6 +497,22 @@ void NativeSink::checkHintFile(double now) {
+          @@ -439,7 +440,12 @@ bool NativeSink::install(double now) {
+               return false;
+             }
+             block_ = block, old_ = old, pid_ = mem_.pid(), target_ = target;
+          -  w_ = 0, lastRpos_ = 0, lastRposT_ = now, offAir_ = false, gainDirty_ = false;
+          +  w_ = 0, lastRpos_ = 0, lastRposT_ = now, lastRposMoveT_ = now, offAir_ = false, gainDirty_ = false;
+          +  phoneW_ = 0;
+          +  {
+          +    uint32_t zero = 0;
+          +    mem_.write(block + kOffPhoneWpos, &zero, 4);
+          +  }
+             lastCalls_ = 0, lastTick_ = 0, behind_ = false, nextCheck_ = 0;
+             statTicks_ = statHits_ = statUnder_ = statSil_ = statSw_ = 0;  // a new block counts from 0
+             seenFlushGen_ = pipe_ ? pipe_->flushGeneration() : 0;
+          @@ -496,6 +502,22 @@ void NativeSink::checkHintFile(double now) {
              logf("native: wheel hint %s", stamp >= 0 ? ("from " + std::string(kHintFile) + ": \"" + lines[0] + "\"").c_str() : "back to the built-in one");
            }
            
@@ -3438,7 +3454,24 @@ jobs:
            void NativeSink::stepTakeover(double now) {
              if (!tk_) {
                TakeoverAddrs t;
-          @@ -772,6 +789,7 @@ void NativeSink::step(double now) {
+          @@ -665,6 +687,16 @@ bool NativeSink::writeFrames(const int16_t* f, uint32_t n) {
+             return mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+           }
+           
+          +void NativeSink::writePhoneRing(const int16_t* f, uint32_t n) {
+          +  while (n) {
+          +    const uint32_t at = phoneW_ & (kRingFrames - 1);
+          +    const uint32_t k = std::min(n, kRingFrames - at);
+          +    if (!mem_.write(block_ + kOffPhoneRing + uint64_t(at) * 4, f, size_t(k) * 4)) return;
+          +    phoneW_ += k, f += size_t(k) * 2, n -= k;
+          +  }
+          +  static_cast<void>(mem_.write(block_ + kOffPhoneWpos, &phoneW_, 4));
+          +}
+          +
+           // GTA VI 01.003.001 game clock (u32 ms): stops while the pause menu / map is open (or the app is
+           // suspended), so a stopped clock is our cue to pause Spotify and resume it when gameplay runs again.
+           // Addresses from the public Leonida Enhanced Edition 01.003.001 data_radio.h (same program as PPSA01547).
+          @@ -772,6 +804,7 @@ void NativeSink::step(double now) {
              }
              if (takeover_) stepTakeover(now), pollInput(now), stepIcon(now), stepHideSong(now);
              pollGamePause(now);
@@ -3446,7 +3479,7 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -816,7 +834,7 @@ void NativeSink::step(double now) {
+          @@ -816,7 +849,7 @@ void NativeSink::step(double now) {
                }
              }
              uint32_t queued = w_ - rpos;
@@ -3455,16 +3488,19 @@ jobs:
                offAir_ = false, lastRposT_ = now;
                w_ = rpos;
                mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
-          @@ -827,7 +845,7 @@ void NativeSink::step(double now) {
+          @@ -826,8 +859,9 @@ void NativeSink::step(double now) {
+             // running in real time instead of stalling it, like a real radio station.
              if (rpos != lastRpos_) {
                if (offAir_) logf("native: back on air");
-               lastRpos_ = rpos, lastRposT_ = now, offAir_ = false;
+          -    lastRpos_ = rpos, lastRposT_ = now, offAir_ = false;
           -  } else if (!offAir_ && queued >= kHighWater / 2 && now - lastRposT_ > 1.5) {
-          +  } else if (!offAir_ && queued >= kHighWater / 2 && now - lastRposT_ > (phoneMode_ ? 0.3 : 1.5)) {
+          +    lastRpos_ = rpos, lastRposT_ = now, lastRposMoveT_ = now, offAir_ = false;
+          +  } else if (!offAir_ && (phoneMode_ ? (now - lastRposMoveT_ > 0.35)
+          +                                    : (queued >= kHighWater / 2 && now - lastRposT_ > 1.5))) {
                offAir_ = true, drainT_ = now;
                logf("native: off air (station not playing), stream keeps running");
              } else if (queued < kHighWater / 2) {
-          @@ -836,7 +854,31 @@ void NativeSink::step(double now) {
+          @@ -836,7 +870,30 @@ void NativeSink::step(double now) {
              if (offAir_) {
                const size_t frames = std::min<size_t>(size_t((now - drainT_) * 48000.0), scratch_.size() / 2);
                drainT_ = now;
@@ -3473,12 +3509,11 @@ jobs:
           +      const size_t got = pipe_->pullAvailable(scratch_.data(), frames);
           +      if (got) {
           +        if (phoneMode_) {
-          +          // The phone's own audio port reads this ring continuously at its own pace; keep writing
-          +          // real-time audio and let the ring wrap instead of rewinding the write position.
-          +          if (!writeFrames(scratch_.data(), uint32_t(got))) {
-          +            logf("native: ring write failed");
-          +            block_ = 0;
-          +          }
+          +          // The phone's own audio-out thread consumes its own ring at its own pace.
+          +          phoneSpeaker_.process(scratch_.data(), got);
+          +          leveler_.process(scratch_.data(), got);
+          +          meter(scratch_.data(), got, now);
+          +          writePhoneRing(scratch_.data(), uint32_t(got));
           +        } else {
           +          // Keep the latest audio primed in our ring so a newly started emitter (e.g. the
           +          // phone's portable radio) begins playing at once instead of stalling on an empty ring.
@@ -3497,20 +3532,30 @@ jobs:
                return;
              }
              // After a starve (first play, skip, resume), build a small lead before feeding the game ring;
-          @@ -852,7 +894,7 @@ void NativeSink::step(double now) {
+          @@ -852,7 +909,8 @@ void NativeSink::step(double now) {
              }
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
           -    if (got) leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
           +    if (got) phoneSpeaker_.process(scratch_.data(), got), leveler_.process(scratch_.data(), got), meter(scratch_.data(), got, now);
+          +    if (got && phoneMode_) writePhoneRing(scratch_.data(), uint32_t(got));
                if (got && !writeFrames(scratch_.data(), uint32_t(got))) {
                  logf("native: ring write failed");
                  block_ = 0;
           diff --git a/src/sink/native_sink.hpp b/src/sink/native_sink.hpp
-          index 8729bcf..7f1ad8b 100644
+          index 8729bcf..3bc8e3d 100644
           --- a/src/sink/native_sink.hpp
           +++ b/src/sink/native_sink.hpp
-          @@ -110,6 +110,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -48,6 +48,8 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             static constexpr uint32_t kStationHash = 0xFD094486u;  // Thrillbilly Mud Club Radio
+             static constexpr uint64_t kBlockSize = 0x40000;
+             static constexpr uint64_t kOffState = 0x1000, kOffRing = 0x4000;
+          +  static constexpr uint64_t kOffPhoneRing = 0x18000; /* 64 KiB ring for the phone's audio-out thread */
+          +  static constexpr uint64_t kOffPhoneWpos = 0x1F00;  /* write position of the phone ring, in frames */
+             static constexpr uint32_t kRingFrames = 16384;  // = mixer.c RING
+             static constexpr uint32_t kHighWater = 48000 * 3 / 10;
+             static constexpr uint32_t kPrefillFrames = 48000 / 4;  // 250 ms lead after a start/skip/resume (absorbs jitter)
+          @@ -110,6 +112,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
              // Preview file: line 1 replaces the hint with several inputs, line 2 (optional) with one;
              // picked up within a second, shown at once in an open wheel (live label).
              static constexpr const char* kHintFile = "/data/radio305/wheel-hint.txt";
@@ -3518,7 +3563,15 @@ jobs:
              // Rebuild the open wheel's label when our text changes (WheelRefresh): Off, Watch (log only), On.
              void setLiveLabel(WheelRefresh::Mode m) { liveLabel_ = m; }
              // Album art on our station's wheel icon (StationIcon); off = the station's own icon.
-          @@ -237,9 +238,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -186,6 +189,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+             bool install(double now);
+             bool isOurBlock(uint64_t b);  // our tag, or (a block from before the tag) our mixer state
+             bool writeFrames(const int16_t* f, uint32_t n);
+          +  void writePhoneRing(const int16_t* f, uint32_t n);
+             int targetSoundId();
+             void sleepS(double s);
+           
+          @@ -237,9 +241,12 @@ class NativeSink final : public PcmSink, public MetadataSink {
              double gameMsChangeT_ = 0, nextGamePausePoll_ = 0, prefillStart_ = 0;
              std::atomic<bool> hint_{true};
              void checkHintFile(double now);
@@ -3531,7 +3584,7 @@ jobs:
              WheelRefresh::Mode liveLabel_ = WheelRefresh::Mode::On;
              std::unique_ptr<WheelRefresh> wr_;
              // icon: cover RGBA -> BC7 for the streamed texture's layout on artThread_, handed to icon_ on the sink thread
-          @@ -272,6 +276,7 @@ class NativeSink final : public PcmSink, public MetadataSink {
+          @@ -272,11 +279,14 @@ class NativeSink final : public PcmSink, public MetadataSink {
              std::atomic<int> volume_{100};
              std::atomic<bool> gainDirty_{true}, offAir_{false};
              Leveler leveler_;
@@ -3539,6 +3592,13 @@ jobs:
            
              // sink-thread state
              uint64_t block_ = 0, old_ = 0;
+             int pid_ = -1;
+             uint32_t w_ = 0, lastRpos_ = 0, lastCalls_ = 0, lastTick_ = 0;
+          +  uint32_t phoneW_ = 0;
+          +  double lastRposMoveT_ = 0;
+             bool behind_ = false;  // another hook in slot 0 calls us
+             double nextStats_ = 0, nextSummary_ = 0;
+             void meter(const int16_t* s, size_t frames, double now);
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
           index 916634a..aaef804 100644
           --- a/src/source/soloist_link.cpp
