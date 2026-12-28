@@ -3404,7 +3404,7 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/sink/native_sink.cpp b/src/sink/native_sink.cpp
-          index 6e4d36d..b3f6309 100644
+          index 6e4d36d..f465ba6 100644
           --- a/src/sink/native_sink.cpp
           +++ b/src/sink/native_sink.cpp
           @@ -10,6 +10,7 @@
@@ -3446,7 +3446,31 @@ jobs:
              if (now >= nextStats_) {  // the audio's health, every 5 s (one read): players per tick, underruns, limiter
                nextStats_ = now + 5;
                MixerState ms{};
-          @@ -852,7 +870,7 @@ void NativeSink::step(double now) {
+          @@ -836,7 +854,22 @@ void NativeSink::step(double now) {
+             if (offAir_) {
+               const size_t frames = std::min<size_t>(size_t((now - drainT_) * 48000.0), scratch_.size() / 2);
+               drainT_ = now;
+          -    if (frames) pipe_->pullAvailable(scratch_.data(), frames);
+          +    if (frames) {
+          +      const size_t got = pipe_->pullAvailable(scratch_.data(), frames);
+          +      if (got) {
+          +        // Keep the latest audio primed in our ring so a newly started emitter (e.g. the
+          +        // phone's portable radio) begins playing at once instead of stalling on an empty ring.
+          +        const uint32_t q = w_ - rpos;
+          +        if (q + got > kHighWater / 2) {
+          +          w_ = rpos;
+          +          mem_.write(block_ + kOffState + offsetof(MixerState, wpos), &w_, 4);
+          +        }
+          +        if (!writeFrames(scratch_.data(), uint32_t(got))) {
+          +          logf("native: ring write failed");
+          +          block_ = 0;
+          +        }
+          +      }
+          +    }
+               return;
+             }
+             // After a starve (first play, skip, resume), build a small lead before feeding the game ring;
+          @@ -852,7 +885,7 @@ void NativeSink::step(double now) {
              }
              if (queued < kHighWater) {
                const size_t got = pipe_->pullAvailable(scratch_.data(), std::min<size_t>(kHighWater - queued, scratch_.size() / 2));
