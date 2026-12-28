@@ -3462,12 +3462,41 @@ jobs:
                link.reset();
              }
            
+          diff --git a/src/net/http.cpp b/src/net/http.cpp
+          index 804a581..26c48f3 100644
+          --- a/src/net/http.cpp
+          +++ b/src/net/http.cpp
+          @@ -187,8 +187,10 @@ bool parseResponse(const std::vector<uint8_t>& raw, int& status, std::string& lo
+           namespace {
+           // One request to one URL, every address the name has (two rounds, 4 s connect timeout each).
+           bool fetchOnce(const std::string& dns, const Url& u, const HttpOptions& o, std::vector<uint8_t>& raw, std::string& why) {
+          -  const std::string req = "GET " + u.path + " HTTP/1.0\r\nHost: " + u.host + "\r\nUser-Agent: " + o.userAgent +
+          -                          "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+          +  std::string req = "GET " + u.path + " HTTP/1.0\r\nHost: " + u.host + "\r\nUser-Agent: " + o.userAgent +
+          +                    "\r\nAccept: */*\r\n";
+          +  for (const auto& header : o.headers) req += header + "\r\n";
+          +  req += "Connection: close\r\n\r\n";
+             for (int round = 0; round < 2; ++round) {
+               const auto ips = dnsAll(dns, u.host);
+               if (ips.empty()) {
+          diff --git a/src/net/http.hpp b/src/net/http.hpp
+          index 909e083..0c3db68 100644
+          --- a/src/net/http.hpp
+          +++ b/src/net/http.hpp
+          @@ -24,6 +24,7 @@ struct HttpOptions {
+             std::string userAgent = "radio305";
+             int redirects = 0;                       // 3xx followed at most this many times
+             int* status = nullptr;                   // out: the last HTTP status (0 = no answer)
+          +  std::vector<std::string> headers;        // extra request header lines (without CRLF)
+           };
+           // GET; the body on a 200, else empty. Blocking: call it off the audio threads.
+           std::vector<uint8_t> httpGet(const std::string& dns, const std::string& url, const HttpOptions& o = {});
           diff --git a/src/phone_fetch.cpp b/src/phone_fetch.cpp
           new file mode 100644
-          index 0000000..3754f0d
+          index 0000000..9472acb
           --- /dev/null
           +++ b/src/phone_fetch.cpp
-          @@ -0,0 +1,184 @@
+          @@ -0,0 +1,457 @@
           +// SPDX-License-Identifier: GPL-3.0-or-later
           +#include "phone_fetch.hpp"
           +
@@ -3477,20 +3506,27 @@ jobs:
           +#include <cstring>
           +#include <fstream>
           +#include <map>
+          +#include <set>
           +#include <sstream>
           +#include <vector>
           +
           +#include "art/cover_art.hpp"
           +#include "net/http.hpp"
           +#include "platform/platform.hpp"
+          +#include "third_party/nlohmann/json.hpp"
           +
           +namespace sr {
           +
           +namespace {
           +
+          +using json = nlohmann::json;
+          +
           +constexpr const char* kCoversDir = "/data/radio305/phone_covers";
-          +constexpr const char* kTitlesDir = "/data/radio305/phone_titles";
+          +constexpr const char* kDetailsDir = "/data/radio305/phone_details";
           +constexpr const char* kRequestFile = "/data/radio305/phone_fetch.req";
+          +constexpr const char* kQueryFile = "/data/radio305/phone_search_query.txt";
+          +constexpr const char* kSearchFile = "/data/radio305/phone_search.json";
+          +constexpr const char* kArtMapFile = "/data/radio305/phone_artmap.txt";
           +constexpr int kArtSize = 128;
           +
           +uint64_t msNow() {
@@ -3502,6 +3538,15 @@ jobs:
           +bool exists(const std::string& p) {
           +  std::ifstream f(p, std::ios::binary);
           +  return bool(f);
+          +}
+          +
+          +bool readText(const std::string& path, std::string& out) {
+          +  std::ifstream f(path, std::ios::binary);
+          +  if (!f) return false;
+          +  std::ostringstream ss;
+          +  ss << f.rdbuf();
+          +  out = ss.str();
+          +  return true;
           +}
           +
           +bool writeAtomic(const std::string& path, const void* data, size_t len) {
@@ -3516,7 +3561,7 @@ jobs:
           +}
           +
           +bool safeId(const std::string& s) {
-          +  if (s.empty() || s.size() > 80) return false;
+          +  if (s.empty() || s.size() > 100) return false;
           +  for (char c : s) {
           +    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
           +      return false;
@@ -3539,6 +3584,28 @@ jobs:
           +  return s;
           +}
           +
+          +std::string cleanField(const std::string& in) {
+          +  std::string out;
+          +  out.reserve(in.size());
+          +  for (char c : in) out.push_back((c == '\t' || c == '\n' || c == '\r') ? ' ' : c);
+          +  for (auto& c : out) {
+          +    const unsigned char u = static_cast<unsigned char>(c);
+          +    if (u == 0xc2 || u == 0xc3) continue;  // handled as UTF-8 bytes anyway; no-op placeholder
+          +  }
+          +  // Non-breaking spaces from Spotify JSON become a normal space.
+          +  std::string fixed;
+          +  for (size_t i = 0; i < out.size();) {
+          +    if (i + 1 < out.size() && static_cast<unsigned char>(out[i]) == 0xc2 &&
+          +        static_cast<unsigned char>(out[i + 1]) == 0xa0) {
+          +      fixed.push_back(' ');
+          +      i += 2;
+          +    } else {
+          +      fixed.push_back(out[i++]);
+          +    }
+          +  }
+          +  return fixed;
+          +}
+          +
           +std::string pageTitle(const std::string& html) {
           +  size_t a = html.find("<title");
           +  if (a == std::string::npos) return {};
@@ -3559,12 +3626,83 @@ jobs:
           +  return t;
           +}
           +
+          +std::string urlEncode(const std::string& s) {
+          +  static const char* hex = "0123456789ABCDEF";
+          +  std::string out;
+          +  for (unsigned char c : s) {
+          +    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+          +        c == '.' || c == '~') {
+          +      out.push_back(char(c));
+          +    } else {
+          +      out.push_back('%');
+          +      out.push_back(hex[c >> 4]);
+          +      out.push_back(hex[c & 15]);
+          +    }
+          +  }
+          +  return out;
+          +}
+          +
+          +std::string fnvHex(const std::string& s) {
+          +  uint64_t h = 1469598103934665603ull;
+          +  for (unsigned char c : s) {
+          +    h ^= c;
+          +    h *= 1099511628211ull;
+          +  }
+          +  char b[32];
+          +  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
+          +  return b;
+          +}
+          +
+          +std::string extractImageUrl(const json& coverArt) {
+          +  if (!coverArt.is_object() || !coverArt.contains("sources") || !coverArt["sources"].is_array()) return {};
+          +  const json* best = nullptr;
+          +  for (const auto& s : coverArt["sources"]) {
+          +    if (!s.is_object() || !s.contains("url") || !s["url"].is_string()) continue;
+          +    if (!best) best = &s;
+          +    const int w = s.value("width", 0);
+          +    if (w <= 320 && s.value("height", 0) <= 320) best = &s;
+          +  }
+          +  return best ? (*best)["url"].get<std::string>() : std::string();
+          +}
+          +
+          +std::string extractImagesUrl(const json& images) {
+          +  if (!images.is_object() || !images.contains("items") || !images["items"].is_array()) return {};
+          +  for (const auto& item : images["items"]) {
+          +    const std::string url = extractImageUrl(item);
+          +    if (!url.empty()) return url;
+          +  }
+          +  return {};
+          +}
+          +
+          +std::string joinArtists(const json& artists) {
+          +  std::string out;
+          +  if (!artists.is_object() || !artists.contains("items") || !artists["items"].is_array()) return out;
+          +  for (const auto& a : artists["items"]) {
+          +    std::string name;
+          +    if (a.is_object() && a.contains("profile") && a["profile"].is_object() &&
+          +        a["profile"].contains("name") && a["profile"]["name"].is_string()) {
+          +      name = a["profile"]["name"].get<std::string>();
+          +    }
+          +    if (!name.empty()) out += (out.empty() ? "" : ", ") + cleanField(name);
+          +  }
+          +  return out;
+          +}
+          +
           +}  // namespace
           +
           +PhoneFetch::PhoneFetch(std::string dns, std::string caBundle) : dns_(std::move(dns)), ca_(std::move(caBundle)) {
           +  (void)ensureDir(kDataDir);
           +  (void)ensureDir(kCoversDir);
-          +  (void)ensureDir(kTitlesDir);
+          +  (void)ensureDir(kDetailsDir);
+          +  {
+          +    std::ifstream f(kArtMapFile, std::ios::binary);
+          +    std::string line;
+          +    while (std::getline(f, line)) {
+          +      if (!line.empty() && line.back() == '\r') line.pop_back();
+          +      const size_t sp = line.find(' ');
+          +      if (sp != std::string::npos && sp > 0 && sp + 1 < line.size()) artUrls_[line.substr(0, sp)] = line.substr(sp + 1);
+          +    }
+          +  }
           +  thread_ = std::thread(&PhoneFetch::run, this);
           +}
           +
@@ -3573,52 +3711,218 @@ jobs:
           +  if (thread_.joinable()) thread_.join();
           +}
           +
-          +void PhoneFetch::fetchCover(const std::string& id, const std::string& outPath) {
+          +std::string PhoneFetch::artKeyFor(const std::string& url) {
+          +  static constexpr char prefix[] = "https://i.scdn.co/image/";
+          +  if (url.rfind(prefix, 0) == 0) {
+          +    std::string key = url.substr(sizeof prefix - 1);
+          +    const size_t q = key.find('?');
+          +    if (q != std::string::npos) key.resize(q);
+          +    if (safeId(key)) return key;
+          +  }
+          +  const std::string key = "u_" + fnvHex(url);
+          +  auto it = artUrls_.find(key);
+          +  if (it == artUrls_.end()) {
+          +    artUrls_[key] = url;
+          +    std::ofstream f(kArtMapFile, std::ios::binary | std::ios::app);
+          +    if (f) f << key << ' ' << url << '\n';
+          +  }
+          +  return key;
+          +}
+          +
+          +void PhoneFetch::fetchCover(const std::string& key, const std::string& outPath) {
+          +  std::string url;
+          +  auto it = artUrls_.find(key);
+          +  if (it != artUrls_.end()) url = it->second;
+          +  else url = "https://i.scdn.co/image/" + key;
           +  net::HttpOptions o;
           +  o.caFile = ca_;
           +  o.redirects = 3;
           +  o.userAgent = "radio305/phone";
-          +  const std::string url = "https://i.scdn.co/image/" + id;
           +  const auto bytes = net::httpGet(dns_, url, o);
           +  if (bytes.empty()) {
-          +    logf("phone fetch: cover %s failed", id.c_str());
+          +    logf("phone fetch: cover %s failed", key.c_str());
           +    return;
           +  }
           +  std::vector<uint8_t> rgba;
           +  std::string err;
           +  if (!decodeCoverSized(bytes.data(), bytes.size(), kArtSize, rgba, err) ||
           +      rgba.size() != size_t{kArtSize} * kArtSize * 4) {
-          +    logf("phone fetch: cover %s: %s", id.c_str(), err.c_str());
+          +    logf("phone fetch: cover %s: %s", key.c_str(), err.c_str());
           +    return;
           +  }
-          +  if (writeAtomic(outPath, rgba.data(), rgba.size())) logf("phone fetch: cover %s ok", id.c_str());
-          +  else logf("phone fetch: cover %s write failed", id.c_str());
+          +  if (writeAtomic(outPath, rgba.data(), rgba.size())) logf("phone fetch: cover %s ok", key.c_str());
+          +  else logf("phone fetch: cover %s write failed", key.c_str());
           +}
           +
-          +void PhoneFetch::fetchTitle(const std::string& id, const std::string& outPath) {
+          +void PhoneFetch::fetchDetail(const std::string& type, const std::string& id, const std::string& outPath) {
           +  net::HttpOptions o;
           +  o.caFile = ca_;
           +  o.redirects = 3;
-          +  o.userAgent = "radio305/phone";
-          +  const std::string url = "https://open.spotify.com/embed/playlist/" + id;
+          +  o.userAgent = "Mozilla/5.0";
+          +  const std::string url = "https://open.spotify.com/embed/" + type + "/" + id;
           +  const auto bytes = net::httpGet(dns_, url, o);
           +  if (bytes.empty()) {
-          +    logf("phone fetch: title %s failed", id.c_str());
+          +    logf("phone fetch: %s %s failed", type.c_str(), id.c_str());
           +    return;
           +  }
           +  const std::string html(bytes.begin(), bytes.end());
-          +  const std::string title = pageTitle(html);
-          +  if (title.empty()) {
-          +    logf("phone fetch: title %s: no title in page", id.c_str());
+          +  const size_t mark = html.find("<script id=\"__NEXT_DATA__\"");
+          +  if (mark == std::string::npos) {
+          +    logf("phone fetch: %s %s: no state", type.c_str(), id.c_str());
           +    return;
           +  }
-          +  if (writeAtomic(outPath, title.data(), title.size())) logf("phone fetch: title %s -> %s", id.c_str(), title.c_str());
-          +  else logf("phone fetch: title %s write failed", id.c_str());
+          +  const size_t start = html.find('>', mark);
+          +  const size_t end = html.find("</script>", start == std::string::npos ? mark : start);
+          +  if (start == std::string::npos || end == std::string::npos) return;
+          +  const json doc = json::parse(html.substr(start + 1, end - start - 1), nullptr, false);
+          +  if (doc.is_discarded() || !doc.is_object()) return;
+          +  const json& entity = doc["props"]["pageProps"]["state"]["data"]["entity"];
+          +  if (!entity.is_object()) return;
+          +  std::string title;
+          +  if (entity.contains("name") && entity["name"].is_string()) title = entity["name"].get<std::string>();
+          +  else if (entity.contains("title") && entity["title"].is_string()) title = entity["title"].get<std::string>();
+          +  if (title.empty()) title = pageTitle(html);
+          +  if (title.empty()) title = type == "playlist" ? "Playlist" : "Album";
+          +  std::string out = cleanField(title) + "\n";
+          +  if (entity.contains("trackList") && entity["trackList"].is_array()) {
+          +    for (const auto& t : entity["trackList"]) {
+          +      if (!t.is_object() || !t.contains("uri") || !t["uri"].is_string()) continue;
+          +      const std::string uri = t["uri"].get<std::string>();
+          +      if (uri.rfind("spotify:track:", 0) != 0 && uri.rfind("spotify:episode:", 0) != 0) continue;
+          +      const std::string name = t.value("title", t.value("name", std::string("Untitled")));
+          +      const std::string artist = t.value("subtitle", std::string(""));
+          +      out += uri + "\t" + cleanField(name) + "\t" + cleanField(artist) + "\n";
+          +      if (out.size() > 30000) break;
+          +    }
+          +  }
+          +  if (writeAtomic(outPath, out.data(), out.size())) {
+          +    logf("phone fetch: %s %s -> %s (%u bytes)", type.c_str(), id.c_str(), cleanField(title).c_str(),
+          +         unsigned(out.size()));
+          +  }
+          +}
+          +
+          +bool PhoneFetch::ensureToken() {
+          +  const uint64_t now = msNow();
+          +  if (!token_.empty() && now + 30000 < tokenExpiry_) return true;
+          +  net::HttpOptions o;
+          +  o.caFile = ca_;
+          +  o.userAgent = "Mozilla/5.0";
+          +  const auto bytes = net::httpGet(dns_, "https://open.spotify.com/embed/track/09VMgxIhiWqEyI9JQQIr55", o);
+          +  if (bytes.empty()) return false;
+          +  const std::string html(bytes.begin(), bytes.end());
+          +  const size_t a = html.find("\"accessToken\":\"");
+          +  const size_t e = html.find("\"accessTokenExpirationTimestampMs\":");
+          +  if (a == std::string::npos || e == std::string::npos) return false;
+          +  const size_t s = a + 15;
+          +  const size_t q = html.find('"', s);
+          +  if (q == std::string::npos) return false;
+          +  token_ = html.substr(s, q - s);
+          +  const size_t ds = e + 36;
+          +  uint64_t exp = 0;
+          +  for (size_t i = ds; i < html.size() && html[i] >= '0' && html[i] <= '9'; ++i) exp = exp * 10 + uint64_t(html[i] - '0');
+          +  tokenExpiry_ = exp;
+          +  logf("phone fetch: anonymous web token %s", token_.empty() ? "missing" : "ok");
+          +  return !token_.empty();
+          +}
+          +
+          +bool PhoneFetch::runSearch(const std::string& query) {
+          +  if (query.empty()) return false;
+          +  for (int attempt = 0; attempt < 2; ++attempt) {
+          +    if (!ensureToken()) return false;
+          +    json vars = {{"searchTerm", query}, {"offset", 0}, {"limit", 10}, {"numberOfTopResults", 5},
+          +                 {"includeAudiobooks", false}};
+          +    json ext = {{"persistedQuery", {{"version", 1},
+          +                                    {"sha256Hash", "60efc08b8017f382e73ba2e02ac03d3c3b209610de99da618f36252e457665dd"}}}};
+          +    const std::string url = "https://api-partner.spotify.com/pathfinder/v1/query?operationName=searchDesktop&variables=" +
+          +                            urlEncode(vars.dump()) + "&extensions=" + urlEncode(ext.dump());
+          +    net::HttpOptions o;
+          +    o.caFile = ca_;
+          +    o.redirects = 1;
+          +    o.userAgent = "Mozilla/5.0";
+          +    int status = 0;
+          +    o.status = &status;
+          +    o.headers = {"Authorization: Bearer " + token_, "App-Platform: WebPlayer", "Accept: application/json",
+          +                 "Origin: https://open.spotify.com", "Referer: https://open.spotify.com/"};
+          +    const auto bytes = net::httpGet(dns_, url, o);
+          +    if ((status == 401 || status == 403) && attempt == 0) {
+          +      token_.clear();
+          +      tokenExpiry_ = 0;
+          +      continue;
+          +    }
+          +    if (bytes.empty()) {
+          +      logf("phone fetch: search \"%s\" failed (%d)", query.c_str(), status);
+          +      return false;
+          +    }
+          +    const json doc = json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
+          +    if (doc.is_discarded() || !doc.is_object() || !doc.contains("data")) return false;
+          +    const json& sv = doc["data"]["searchV2"];
+          +    json out = {{"query", query}, {"results", json::array()}};
+          +    auto add = [&](int kind, const std::string& title, const std::string& subtitle, const std::string& uri,
+          +                   const std::string& imageUrl) {
+          +      if (title.empty() || uri.empty() || out["results"].size() >= 24) return;
+          +      std::string art = imageUrl.empty() ? std::string() : artKeyFor(imageUrl);
+          +      out["results"].push_back({{"kind", kind}, {"title", cleanField(title)}, {"subtitle", cleanField(subtitle)},
+          +                                {"uri", uri}, {"art", art}});
+          +    };
+          +    if (sv.contains("tracksV2") && sv["tracksV2"].contains("items")) {
+          +      int n = 0;
+          +      for (const auto& it : sv["tracksV2"]["items"]) {
+          +        if (!it.contains("item") || !it["item"].contains("data")) continue;
+          +        const json& d = it["item"]["data"];
+          +        if (!d.value("playability", json::object()).value("playable", true)) continue;
+          +        std::string img;
+          +        if (d.contains("albumOfTrack")) img = extractImageUrl(d["albumOfTrack"].value("coverArt", json::object()));
+          +        const std::string artists = joinArtists(d.value("artists", json::object()));
+          +        add(0, d.value("name", std::string()), artists.empty() ? "Song" : artists + " \xc2\xb7 Song",
+          +            d.value("uri", std::string()), img);
+          +        if (++n >= 10) break;
+          +      }
+          +    }
+          +    if (sv.contains("albums") && sv["albums"].contains("items")) {
+          +      int n = 0;
+          +      for (const auto& it : sv["albums"]["items"]) {
+          +        if (!it.contains("data")) continue;
+          +        const json& d = it["data"];
+          +        const std::string artists = joinArtists(d.value("artists", json::object()));
+          +        add(1, d.value("name", std::string()), artists.empty() ? "Album" : artists + " \xc2\xb7 Album",
+          +            d.value("uri", std::string()), extractImageUrl(d.value("coverArt", json::object())));
+          +        if (++n >= 7) break;
+          +      }
+          +    }
+          +    if (sv.contains("playlists") && sv["playlists"].contains("items")) {
+          +      int n = 0;
+          +      for (const auto& it : sv["playlists"]["items"]) {
+          +        if (!it.contains("data")) continue;
+          +        const json& d = it["data"];
+          +        add(2, d.value("name", std::string()), "Playlist", d.value("uri", std::string()),
+          +            extractImagesUrl(d.value("images", json::object())));
+          +        if (++n >= 7) break;
+          +      }
+          +    }
+          +    const std::string text = out.dump();
+          +    if (!writeAtomic(kSearchFile, text.data(), text.size())) return false;
+          +    logf("phone fetch: search \"%s\" -> %u result(s)", query.c_str(), unsigned(out["results"].size()));
+          +    return true;
+          +  }
+          +  return false;
           +}
           +
           +void PhoneFetch::run() {
           +  std::map<std::string, uint64_t> retryAt;
+          +  std::string lastQuery;
+          +  uint64_t nextSearchAt = 0;
           +  while (running_.load()) {
+          +    std::string query;
+          +    if (readText(kQueryFile, query)) {
+          +      while (!query.empty() && (query.back() == '\n' || query.back() == '\r')) query.pop_back();
+          +      const uint64_t now = msNow();
+          +      if (!query.empty() && query != lastQuery && now >= nextSearchAt) {
+          +        nextSearchAt = now + 4000;
+          +        if (runSearch(query)) lastQuery = query;
+          +      } else if (query.empty()) {
+          +        lastQuery.clear();
+          +      }
+          +    }
           +    std::ifstream req(kRequestFile, std::ios::binary);
           +    std::string line;
           +    while (running_.load() && std::getline(req, line)) {
@@ -3627,23 +3931,21 @@ jobs:
           +      const char kind = line[0];
           +      const std::string id = line.substr(2);
           +      if (!safeId(id)) continue;
-          +      if (kind == 'C') {
-          +        const std::string out = std::string(kCoversDir) + "/" + id + ".rgba";
-          +        if (exists(out)) continue;
-          +        const uint64_t now = msNow();
-          +        auto it = retryAt.find(out);
-          +        if (it != retryAt.end() && now < it->second) continue;
-          +        retryAt[out] = now + 60000;
-          +        fetchCover(id, out);
-          +      } else if (kind == 'T') {
-          +        const std::string out = std::string(kTitlesDir) + "/" + id + ".txt";
-          +        if (exists(out)) continue;
-          +        const uint64_t now = msNow();
-          +        auto it = retryAt.find(out);
-          +        if (it != retryAt.end() && now < it->second) continue;
-          +        retryAt[out] = now + 60000;
-          +        fetchTitle(id, out);
+          +      std::string out, reqKind;
+          +      if (kind == 'C') out = std::string(kCoversDir) + "/" + id + ".rgba";
+          +      else if (kind == 'P' || kind == 'A') {
+          +        reqKind = kind == 'P' ? "playlist" : "album";
+          +        out = std::string(kDetailsDir) + "/" + reqKind + "_" + id + ".txt";
+          +      } else {
+          +        continue;
           +      }
+          +      if (exists(out)) continue;
+          +      const uint64_t now = msNow();
+          +      auto it = retryAt.find(out);
+          +      if (it != retryAt.end() && now < it->second) continue;
+          +      retryAt[out] = now + 60000;
+          +      if (kind == 'C') fetchCover(id, out);
+          +      else fetchDetail(reqKind, id, out);
           +    }
           +    for (int i = 0; i < 12 && running_.load(); ++i) {
           +      std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -3654,15 +3956,17 @@ jobs:
           +}  // namespace sr
           diff --git a/src/phone_fetch.hpp b/src/phone_fetch.hpp
           new file mode 100644
-          index 0000000..dfac8db
+          index 0000000..3dae91a
           --- /dev/null
           +++ b/src/phone_fetch.hpp
-          @@ -0,0 +1,26 @@
+          @@ -0,0 +1,35 @@
           +// SPDX-License-Identifier: GPL-3.0-or-later
           +#pragma once
-          +// Small background fetcher for the phone UI: downloads album art thumbnails and resolves
-          +// playlist titles from public Spotify pages, writing files that the phone loader reads.
+          +// Background fetcher for the phone UI: cover thumbnails, album/playlist details (track lists),
+          +// playlist titles and online Spotify search via the web player's anonymous GraphQL endpoint.
           +#include <atomic>
+          +#include <cstdint>
+          +#include <map>
           +#include <string>
           +#include <thread>
           +
@@ -3675,10 +3979,17 @@ jobs:
           +
           + private:
           +  void run();
-          +  void fetchCover(const std::string& id, const std::string& outPath);
-          +  void fetchTitle(const std::string& id, const std::string& outPath);
+          +  void fetchCover(const std::string& key, const std::string& outPath);
+          +  void fetchDetail(const std::string& type, const std::string& id, const std::string& outPath);
+          +  bool ensureToken();
+          +  bool runSearch(const std::string& query);
+          +  std::string artKeyFor(const std::string& url);
           +
           +  std::string dns_, ca_;
+          +  std::string token_;
+          +  uint64_t tokenExpiry_ = 0;
+          +  std::map<std::string, std::string> artUrls_;
+          +  bool runSearchPending_ = false;
           +  std::atomic<bool> running_{true};
           +  std::thread thread_;
           +};
