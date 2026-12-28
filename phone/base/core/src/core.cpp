@@ -268,12 +268,6 @@ void runFrame() {
     updatePlay();
     updateKeyboard();
 
-    phoneFrame(input);
-    if (isPhoneActive()) {
-        const uint32_t hidden = phoneHiddenButtons();
-        input = withoutButtons(input, hidden);
-        controller = withoutButtons(controller, hidden);
-    }
 
     /* The open menu takes over the controller, so it may only be open while it is on screen. */
     const bool canShow = isInPlay() && isRenderReady();
@@ -456,14 +450,15 @@ PadAnswer ol_core_pad(uint32_t held, int8_t leftX, int8_t leftY, int8_t rightX, 
     pad.pressed.fetchOr(held & ~previous);
     const Stick right = {.x = rightX, .y = rightY};
     pad.sticks.store({.left = {.x = leftX, .y = leftY}, .right = right});
+    const uint32_t phoneHidden = phonePadInput(held);
 
     if (isGamePaused()) {
         pad.pressed.store(0); /* they were for the pause menu */
         pad.hidden.store(0);
-        return answerPad(0, right, wholeStick);
+        return answerPad(phoneHidden & held, right, wholeStick);
     }
 
-    uint32_t hidden = pad.hidden.load();
+    uint32_t hidden = pad.hidden.load() | phoneHidden;
     if (menuOpen.load()) {
         hidden |= menuButtons.load();
     }

@@ -774,7 +774,7 @@ void MenuObjects::updateOverlay(const Overlay &overlay) {
     }
 }
 
-/* Minimal proof of concept on the phone movie: 512 x 1024 stage. */
+/* Phone screen UI, in the phone movie's 512 x 1024 stage. */
 void appendEscaped(TextWriter &out, const char *text, size_t limit) {
     size_t i = 0;
     for (; text[i] && i < limit; i++) {
@@ -838,13 +838,37 @@ class PhoneObjects {
 
     void forget() { __builtin_memset(static_cast<void *>(this), 0, sizeof *this); }
 
-    void draw(const PhoneView &phone) {
+    uint64_t rootValue() const { return root_.rawValue(); }
+
+    void hideAll() const {
+        background_.setVisible(false);
+        card_.setVisible(false);
+        art_.setVisible(false);
+        accent_.setVisible(false);
+        heading_.setVisible(false);
+        track_.setVisible(false);
+        artist_.setVisible(false);
+        status_.setVisible(false);
+        device_.setVisible(false);
+        hint_.setVisible(false);
+        tileIcon_.setVisible(false);
+        tileLabelBg_.setVisible(false);
+        tileGlyph_.setVisible(false);
+        tileLabel_.setVisible(false);
+    }
+
+    void drawApp(const PhoneView &phone) {
+        hideAll();
+        background_.setVisible(true);
         background_.clear();
         background_.drawRound({.x = 0.0F, .y = 0.0F, .width = 512.0F, .height = 1024.0F}, 0.0F, 0x0B0D0C, 1.0);
+        accent_.setVisible(true);
         accent_.clear();
         accent_.drawRound({.x = 0.0F, .y = 0.0F, .width = 512.0F, .height = 12.0F}, 0.0F, 0x1DB954, 1.0);
+        card_.setVisible(true);
         card_.clear();
         card_.drawRound({.x = 56.0F, .y = 150.0F, .width = 400.0F, .height = 350.0F}, 28.0F, 0x16221B, 1.0);
+        art_.setVisible(true);
         art_.clear();
         art_.drawRound({.x = 146.0F, .y = 180.0F, .width = 220.0F, .height = 220.0F}, 100.0F, 0x1F3B2C, 1.0);
 
@@ -878,7 +902,6 @@ class PhoneObjects {
         placeLine(hint_,
                   {.x = 30.0F, .y = 900.0F, .width = 452.0F, .height = 70.0F}, "$font15", 13, "B3B3B3",
                   "Left/Right: prev/next   Triangle: play/pause   Square: connect   Circle: back", false);
-        /* The stock phone rebuilds its root every frame; move every object to the front again, in order. */
         static_cast<void>(root_.addChild(background_));
         static_cast<void>(root_.addChild(card_));
         static_cast<void>(root_.addChild(art_));
@@ -891,15 +914,47 @@ class PhoneObjects {
         static_cast<void>(root_.addChild(hint_));
     }
 
+    void drawTile(bool newsSelected, const float box[4]) {
+        hideAll();
+        float x = box[0], y = box[1], w = box[2], h = box[3];
+        if (!(w > 20.0F && h > 20.0F && w < 300.0F && h < 300.0F)) {
+            x = 161.2F;
+            y = 560.0F;
+            w = 85.3F;
+            h = 96.0F;
+        }
+        tileIcon_.setVisible(true);
+        tileIcon_.clear();
+        tileIcon_.drawRound({.x = x - 1.5F, .y = y - 1.5F, .width = w + 3.0F, .height = h + 3.0F}, 24.0F, 0x101413, 1.0);
+        tileIcon_.drawEllipse({.x = x + 3.0F, .y = y + 3.0F, .width = w - 6.0F, .height = h - 6.0F}, 0x1DB954, 1.0);
+        static_cast<void>(root_.addChild(tileIcon_));
+        const int32_t glyphSize = static_cast<int32_t>(h * 0.42F);
+        placeLine(tileGlyph_, {.x = x, .y = y + (h * 0.20F), .width = w, .height = h * 0.60F}, "$font14",
+                  glyphSize > 12 ? glyphSize : 24, "FFFFFF", "S", true);
+        static_cast<void>(root_.addChild(tileGlyph_));
+        if (newsSelected) {
+            tileLabelBg_.setVisible(true);
+            tileLabelBg_.clear();
+            tileLabelBg_.drawRound({.x = 176.0F, .y = 860.0F, .width = 190.0F, .height = 46.0F}, 23.0F, 0x0B0D0C, 0.94);
+            static_cast<void>(root_.addChild(tileLabelBg_));
+            placeLine(tileLabel_, {.x = 176.0F, .y = 863.0F, .width = 190.0F, .height = 42.0F}, "$font15", 21, "FFFFFF",
+                      "Spotify", false);
+            static_cast<void>(root_.addChild(tileLabel_));
+        }
+    }
+
   private:
     bool build() {
         if (!root_.openRoot() || !background_.create(root_) || !card_.create(root_) || !art_.create(root_) ||
-            !accent_.create(root_) || !shadow_.create() || !heading_.create(root_, shadow_) ||
-            !track_.create(root_, shadow_) || !artist_.create(root_, shadow_) ||
-            !status_.create(root_, shadow_) || !device_.create(root_, shadow_) || !hint_.create(root_, shadow_)) {
+            !accent_.create(root_) || !tileIcon_.create(root_) || !tileLabelBg_.create(root_) || !shadow_.create() ||
+            !heading_.create(root_, shadow_) || !track_.create(root_, shadow_) ||
+            !artist_.create(root_, shadow_) || !status_.create(root_, shadow_) ||
+            !device_.create(root_, shadow_) || !hint_.create(root_, shadow_) ||
+            !tileGlyph_.create(root_, shadow_) || !tileLabel_.create(root_, shadow_)) {
             log("[ol] gfx phone ui failed");
             return false;
         }
+        hideAll();
         return true;
     }
 
@@ -908,6 +963,8 @@ class PhoneObjects {
     gfx::Shape card_;
     gfx::Shape art_;
     gfx::Shape accent_;
+    gfx::Shape tileIcon_;
+    gfx::Shape tileLabelBg_;
     gfx::TextShadow shadow_;
     gfx::Text heading_;
     gfx::Text track_;
@@ -915,6 +972,8 @@ class PhoneObjects {
     gfx::Text status_;
     gfx::Text device_;
     gfx::Text hint_;
+    gfx::Text tileGlyph_;
+    gfx::Text tileLabel_;
     bool ready_ = false;
     uint32_t failures_ = 0;
     uint32_t retryAt_ = 0;
@@ -971,8 +1030,22 @@ bool isRenderReady() {
 void renderMenu(const void *holder) {
     if (void *phone = holder ? selectPhone(holder, dropPhoneObjects) : nullptr) {
         gfx::setMovie(phone);
-        if (readPhoneView(phoneView) && phoneObjects.prepare()) {
-            phoneObjects.draw(phoneView);
+        if (phoneObjects.prepare()) {
+            static_cast<void>(readPhoneView(phoneView));
+            bool homeValid = false;
+            bool newsSelected = false;
+            float tileBox[4] = {};
+            if (phoneObjects.rootValue()) {
+                readPhoneHomeState(phoneObjects.rootValue(), homeValid, newsSelected, tileBox);
+            }
+            publishPhoneHomeState(homeValid, newsSelected);
+            if (phoneAppOpen()) {
+                phoneObjects.drawApp(phoneView);
+            } else if (homeValid) {
+                phoneObjects.drawTile(newsSelected, tileBox);
+            } else {
+                phoneObjects.hideAll();
+            }
             notePhoneRendered();
         }
         return;

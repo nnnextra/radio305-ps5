@@ -27,6 +27,15 @@ void notePhoneRendered();
 /* Script thread: whether it has been on screen in the last few frames, and the buttons it takes. */
 bool isPhoneActive();
 uint32_t phoneHiddenButtons();
-void phoneFrame(const Input &input);
+uint32_t phonePadInput(uint32_t held);
+
+/* Phone home-screen tile state, read on the render thread from the root object. */
+bool readPhoneHomeState(uint64_t rootObject, bool &homeValid, bool &newsSelected, float box[4]);
+void publishPhoneHomeState(bool homeValid, bool newsSelected);
+bool phoneNewsSelected();
+
+/* Whether our full Spotify app is open over the home screen. */
+bool phoneAppOpen();
+void setPhoneAppOpen(bool open);
 
 } // namespace ol

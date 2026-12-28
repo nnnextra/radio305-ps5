@@ -61,6 +61,9 @@ class Object {
     /* The movie's own root. */
     bool openRoot();
 
+    /* The engine's pointer to this object, for reading its internals. */
+    [[nodiscard]] uint64_t rawValue() const { return value_.data; }
+
     /* Makes an object of a class: create("Array") */
     template <typename... Args> bool create(const char *className, const Args &...args) {
         const Value values[] = {asValue(args)..., Value()};
