@@ -349,29 +349,19 @@ std::string base62(const std::string &bytes) {
     static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     std::vector<uint8_t> num(bytes.begin(), bytes.end());
     std::string out;
-    bool any = true;
-    while (any) {
-        any = false;
+    for (;;) {
         unsigned rem = 0;
+        bool nonzero = false;
         for (uint8_t &byte : num) {
             const unsigned cur = (rem << 8) | byte;
             byte = static_cast<uint8_t>(cur / 62);
             rem = cur % 62;
             if (byte) {
-                any = true;
+                nonzero = true;
             }
         }
-        if (any || out.empty()) {
-            out.push_back(alphabet[rem]);
-        }
-        bool allZero = true;
-        for (uint8_t byte : num) {
-            if (byte) {
-                allZero = false;
-                break;
-            }
-        }
-        if (allZero) {
+        out.push_back(alphabet[rem]);
+        if (!nonzero) {
             break;
         }
     }

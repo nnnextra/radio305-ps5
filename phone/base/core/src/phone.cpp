@@ -1206,6 +1206,9 @@ uint32_t phonePadInput(uint32_t held) {
                                 requestPhoneTextCommand(PhoneControl::Command::PlayUri, item.uri);
                             } else {
                                 openPhoneDetail(item.uri, 1, 1, index);
+                                page = 3;
+                                row = 0;
+                                index = 0;
                             }
                         }
                     }
@@ -1250,6 +1253,9 @@ uint32_t phonePadInput(uint32_t held) {
                             requestPhoneTextCommand(PhoneControl::Command::PlayUri, item.uri);
                         } else {
                             openPhoneDetail(item.uri, 2, 0, index);
+                            page = 3;
+                            row = 0;
+                            index = 0;
                         }
                     }
                     sound = 0x45021b6fu;
