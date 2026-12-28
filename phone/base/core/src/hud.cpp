@@ -79,11 +79,6 @@ bool isHudOnScreen(uintptr_t movie) {
     return isHudMovie(movie) && childrenOf(movie) >= fewestChildren;
 }
 
-bool isPhoneOnScreen(uintptr_t movie) {
-    constexpr uint32_t fewestChildren = 10;
-    return isPhoneMovie(movie) && childrenOf(movie) >= fewestChildren;
-}
-
 } // namespace
 
 void resetHud() {
@@ -142,7 +137,7 @@ void *selectPhone(const void *holder, void (*dropped)()) {
         phoneTarget = {};
         log("[ol] gfx phone movie replaced");
     }
-    if (!now.context || !isPhoneOnScreen(now.movie)) {
+    if (!now.context || !isPhoneMovie(now.movie)) {
         return nullptr;
     }
     if (now != phoneCandidate) {

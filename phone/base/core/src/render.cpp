@@ -878,17 +878,25 @@ class PhoneObjects {
         placeLine(hint_,
                   {.x = 30.0F, .y = 900.0F, .width = 452.0F, .height = 70.0F}, "$font15", 13, "B3B3B3",
                   "Left/Right: prev/next   Triangle: play/pause   Square: connect   Circle: back", false);
-        /* The stock phone rebuilds its root every frame; move our screen to the front again. */
-        static_cast<void>(root_.addChild(screen_));
+        /* The stock phone rebuilds its root every frame; move every object to the front again, in order. */
+        static_cast<void>(root_.addChild(background_));
+        static_cast<void>(root_.addChild(card_));
+        static_cast<void>(root_.addChild(art_));
+        static_cast<void>(root_.addChild(accent_));
+        static_cast<void>(root_.addChild(heading_));
+        static_cast<void>(root_.addChild(track_));
+        static_cast<void>(root_.addChild(artist_));
+        static_cast<void>(root_.addChild(status_));
+        static_cast<void>(root_.addChild(device_));
+        static_cast<void>(root_.addChild(hint_));
     }
 
   private:
     bool build() {
-        if (!root_.openRoot() || !screen_.create("flash.display.Sprite") || !root_.addChild(screen_) ||
-            !background_.create(screen_) || !card_.create(screen_) || !art_.create(screen_) ||
-            !accent_.create(screen_) || !shadow_.create() || !heading_.create(screen_, shadow_) ||
-            !track_.create(screen_, shadow_) || !artist_.create(screen_, shadow_) ||
-            !status_.create(screen_, shadow_) || !device_.create(screen_, shadow_) || !hint_.create(screen_, shadow_)) {
+        if (!root_.openRoot() || !background_.create(root_) || !card_.create(root_) || !art_.create(root_) ||
+            !accent_.create(root_) || !shadow_.create() || !heading_.create(root_, shadow_) ||
+            !track_.create(root_, shadow_) || !artist_.create(root_, shadow_) ||
+            !status_.create(root_, shadow_) || !device_.create(root_, shadow_) || !hint_.create(root_, shadow_)) {
             log("[ol] gfx phone ui failed");
             return false;
         }
@@ -896,7 +904,6 @@ class PhoneObjects {
     }
 
     gfx::Object root_;
-    gfx::Object screen_;
     gfx::Shape background_;
     gfx::Shape card_;
     gfx::Shape art_;
