@@ -199,7 +199,7 @@ void PhoneBridge::publish() {
     }
     auto writeField = [&](size_t offset, const void *data, size_t size) {
         const Bytes bytes{static_cast<const uint8_t *>(data), size};
-        process_.write(phone_ + offsetof(PhoneBox, state) + offset, bytes);
+        static_cast<void>(process_.write(phone_ + offsetof(PhoneBox, state) + offset, bytes));
     };
     uint32_t odd = state_.seq + 1;
     if ((odd & 1U) == 0) {
@@ -259,7 +259,7 @@ void PhoneBridge::pollCommands() {
     }
     uint32_t done = control->seq;
     const Bytes doneBytes{reinterpret_cast<const uint8_t *>(&done), sizeof done};
-    process_.write(phone_ + offsetof(PhoneBox, control) + offsetof(PhoneControl, done), doneBytes);
+    static_cast<void>(process_.write(phone_ + offsetof(PhoneBox, control) + offsetof(PhoneControl, done), doneBytes));
 }
 
 void PhoneBridge::handle(const std::string &text) {

@@ -34,7 +34,6 @@ class PhoneBridge {
     std::mutex stateMx_;
     std::mutex sendMx_;
     int fd_ = -1;
-    uint32_t lastDone_ = 0;
     PhoneState state_{};
 };
 
