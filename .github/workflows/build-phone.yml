@@ -1,0 +1,66 @@
+name: Build Radio305 Phone PoC
+
+on:
+  push:
+    branches: [phone-app]
+    paths:
+      - 'phone/**'
+      - '.github/workflows/build-phone.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      SDK_URL: https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+      SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 python3 make curl unzip
+          mkdir -p "$RUNNER_TEMP/llvm-bin"
+          for t in clang clang++ ld.lld llvm-objcopy llvm-nm; do
+            if command -v "$t" >/dev/null 2>&1; then
+              ln -sf "$(command -v "$t")" "$RUNNER_TEMP/llvm-bin/$t"
+            elif command -v "$t-18" >/dev/null 2>&1; then
+              ln -sf "$(command -v "$t-18")" "$RUNNER_TEMP/llvm-bin/$t"
+            fi
+          done
+          echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
+
+      - name: Verify and unpack PS5 Payload SDK v0.50
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 "$SDK_URL" --output ps5-payload-sdk.zip
+          printf '%s  ps5-payload-sdk.zip\n' "$SDK_SHA256" | sha256sum --check
+          unzip -q ps5-payload-sdk.zip
+          test -x ps5-payload-sdk/bin/prospero-clang
+          echo "PS5_PAYLOAD_SDK=$PWD/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Build Radio305 Phone PoC
+        working-directory: phone
+        run: |
+          clang++ --version | head -1
+          ld.lld --version | head -1
+          make payload
+          test -s build/radio305-phone.elf
+          ls -l build/radio305-phone.elf
+          sha256sum build/radio305-phone.elf
+
+      - name: Run base host tests
+        working-directory: phone
+        run: make test-base
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: radio305-phone-poc
+          path: phone/build/radio305-phone.elf
+          if-no-files-found: error
