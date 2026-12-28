@@ -391,21 +391,32 @@ void updatePhoneStockLabel(uint64_t homeArray, bool hide) {
 
 void updatePhoneStockIcon(uint64_t homeArray, bool hide) {
     static uint64_t lastHomeArray;
-    static uint64_t hiddenObject;
+    static uint64_t hiddenNode;
     if (!hide || !homeArray) {
         return;
     }
     if (homeArray != lastHomeArray) {
         lastHomeArray = homeArray;
-        hiddenObject = 0;
+        hiddenNode = 0;
     }
-    if (hiddenObject) {
+    if (hiddenNode) {
         return;
     }
     const uintptr_t app = memory::readPointer(homeArray + static_cast<uint64_t>(firstIcon + hijackAppIndex) * 16);
-    if (app && gfx::setVisibleRaw(app, false)) {
-        hiddenObject = app;
-        log("[ol] phone home: stock icon hidden");
+    const uintptr_t renderNode = app ? memory::readPointer(app + 0x48) : 0;
+    const uintptr_t node = renderNode ? memory::readPointer(renderNode + 0x28) : 0;
+    if (!node) {
+        return;
+    }
+    const uint32_t flags = memory::read<uint32_t>(node + 0x40);
+    if ((flags & 0x00010000U) != 0) {
+        if (memory::write<uint32_t>(node + 0x40, flags & ~0x00010000U)) {
+            hiddenNode = node;
+            log("[ol] phone home: stock icon hidden");
+        }
+    } else {
+        hiddenNode = node;
+        log("[ol] phone home: stock icon already hidden");
     }
 }
 
