@@ -55,6 +55,13 @@ jobs:
           ls -l build/radio305-phone.elf
           sha256sum build/radio305-phone.elf
 
+      - name: Build upstream OpenLeonida control
+        working-directory: phone-upstream
+        run: |
+          make payload
+          test -s build/openleonida.elf
+          ls -l build/openleonida.elf
+
       - name: Run base host tests
         working-directory: phone
         run: make test-base CXX_TEST=clang++ 2>&1 | tee test.log
@@ -71,5 +78,7 @@ jobs:
         if: always()
         with:
           name: radio305-phone-poc
-          path: phone/build/radio305-phone.elf
+          path: |
+            phone/build/radio305-phone.elf
+            phone-upstream/build/openleonida.elf
           if-no-files-found: error
