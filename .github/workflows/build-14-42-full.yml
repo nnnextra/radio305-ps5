@@ -3434,10 +3434,15 @@ jobs:
           +
            }  // namespace sr
           diff --git a/src/main.cpp b/src/main.cpp
-          index f447f7e..df893fd 100644
+          index f447f7e..f97f7bb 100644
           --- a/src/main.cpp
           +++ b/src/main.cpp
-          @@ -22,6 +22,7 @@
+          @@ -1,3 +1,4 @@
+          +#include <functional>
+           // SPDX-License-Identifier: GPL-3.0-or-later
+           // Copyright (C) 2026 ZackBeal
+           // radio305-core.elf: Spotify (Soloist) and your music on a GTA VI radio station.
+          @@ -22,6 +23,7 @@
            #include <vector>
            
            #include "art/cover_art.hpp"
@@ -3445,7 +3450,7 @@ jobs:
            #include "art/online_cover.hpp"
            #include "net/http.hpp"
            #include "audio/pcm_pipeline.hpp"
-          @@ -308,6 +309,8 @@ int main(int argc, char** argv) {
+          @@ -308,10 +310,16 @@ int main(int argc, char** argv) {
                }
                sr::NetSource net(uint16_t(cfg.netPort), spotifyMeta, cfg.netBind);
                std::unique_ptr<sr::SoloistLink> link;
@@ -3453,8 +3458,18 @@ jobs:
           +    if (!cfg.soloistWs.empty()) phoneFetch = std::make_unique<sr::PhoneFetch>(cfg.dns, cfg.caBundle);
                sr::Controllable* spotify = &net;
                if (!cfg.soloistWs.empty()) {
-                 // Soloist on this console: audio arrives on the net port, everything else via its API
-          @@ -354,6 +357,7 @@ int main(int argc, char** argv) {
+          -      // Soloist on this console: audio arrives on the net port, everything else via its API
+          -      link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, cfg.caBundle, spotifyMeta, cfg.autoConnect);
+          +      // Soloist on this console: audio arrives on the net port, everything else via its API.
+          +      // Only ask Spotify to connect automatically while the target game (GTA VI) is attached.
+          +      std::function<bool()> gameRunning;
+          +      if (native) gameRunning = [native] { return native->installed(); };
+          +      link = std::make_unique<sr::SoloistLink>(cfg.soloistWs, cfg.dns, cfg.caBundle, spotifyMeta, cfg.autoConnect,
+          +                                               std::move(gameRunning));
+                 spotify = link.get();
+                 sr::logf("soloist: using its API at %s for track info and controls", cfg.soloistWs.c_str());
+               }
+          @@ -354,6 +362,7 @@ int main(int argc, char** argv) {
                // now: stop it (and the game side) before they go away. stop() is idempotent.
                sink->stop();
                if (filesThread.joinable()) filesThread.join();
@@ -4291,7 +4306,7 @@ jobs:
              double nextStats_ = 0, nextSummary_ = 0;
              void meter(const int16_t* s, size_t frames, double now);
           diff --git a/src/source/soloist_link.cpp b/src/source/soloist_link.cpp
-          index 916634a..aaef804 100644
+          index 916634a..385c2a4 100644
           --- a/src/source/soloist_link.cpp
           +++ b/src/source/soloist_link.cpp
           @@ -34,6 +34,15 @@ using net::rnd32;
@@ -4310,7 +4325,39 @@ jobs:
            uint64_t nowMs() {
              return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
-          @@ -231,12 +240,18 @@ void SoloistLink::fetchCover(std::string url) {
+          @@ -88,8 +97,9 @@ std::string nameOf(const json& e) {
+           }  // namespace
+           
+           SoloistLink::SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle,
+          -                         std::vector<MetadataSink*> meta, bool autoConnect)
+          -    : dns_(std::move(dnsServer)), meta_(std::move(meta)), autoConnect_(autoConnect) {
+          +                         std::vector<MetadataSink*> meta, bool autoConnect, std::function<bool()> autoConnectAllowed)
+          +    : dns_(std::move(dnsServer)), meta_(std::move(meta)), autoConnect_(autoConnect),
+          +      autoConnectAllowed_(std::move(autoConnectAllowed)) {
+             covers_->meta = meta_;
+             if (!caBundle.empty() && access(caBundle.c_str(), R_OK) == 0) ca_ = std::move(caBundle);
+             else logf("soloist: no CA bundle at %s: album art over plain HTTP", caBundle.c_str());
+          @@ -187,14 +197,15 @@ void SoloistLink::healthLoop() {
+                     wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"get_auth_state\"}");
+                     nextPingMs_ = now + 1500;
+                   }
+          -        if (loggedIn_.load() && !active_.load() && ((autoConnect_ && !userDeactivated_.load()) || wantActive_.load()) &&
+          -            now >= nextActivateMs_) {
+          +        const bool gameRunning = !autoConnectAllowed_ || autoConnectAllowed_();
+          +        if (gameRunning && loggedIn_.load() && !active_.load() &&
+          +            ((autoConnect_ && !userDeactivated_.load()) || wantActive_.load()) && now >= nextActivateMs_) {
+                     logf("soloist: device inactive: asking Spotify to activate this console");
+                     wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"activate\"}");
+                     nextActivateMs_ = now + 5000;
+                   }
+          -        if (loggedIn_.load() && active_.load() && statusKnown_.load() && paused_.load() && wantPlay_.load() &&
+          -            now >= nextPlayMs_) {
+          +        if (gameRunning && loggedIn_.load() && active_.load() && statusKnown_.load() && paused_.load() &&
+          +            wantPlay_.load() && now >= nextPlayMs_) {
+                     logf("soloist: resuming playback after connect/reconnect");
+                     wsSend(fd, 1, "{\"type\":\"command\",\"command\":\"play\"}");
+                     nextPlayMs_ = now + 3000;
+          @@ -231,12 +242,18 @@ void SoloistLink::fetchCover(std::string url) {
                std::vector<uint8_t> rgba;
                std::string err;
                const bool ok = !bytes.empty() && decodeCover(bytes.data(), bytes.size(), rgba, err);
@@ -4330,7 +4377,7 @@ jobs:
              }).detach();
            }
            
-          @@ -294,6 +309,7 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -294,6 +311,7 @@ void SoloistLink::handle(const std::string& text) {
                const std::string key = uri + "\n" + title + "\n" + artists;
                if (!title.empty() && key != lastKey_) {
                  lastKey_ = key;
@@ -4338,7 +4385,7 @@ jobs:
                  logf("soloist: now playing: %s - %s", artists.c_str(), title.c_str());
                  NowPlaying np{title, artists, album, cover, uri, 0};
                  for (auto* s : meta_) s->onNowPlaying(np);
-          @@ -313,6 +329,7 @@ void SoloistLink::handle(const std::string& text) {
+          @@ -313,6 +331,7 @@ void SoloistLink::handle(const std::string& text) {
                  for (auto* sink : meta_) sink->onPlaybackState(s == "playing");
                  if (s == "idle" && !lastKey_.empty()) {  // nothing loaded any more: no stale song on the wheel
                    lastKey_.clear(), lastCover_.clear();  // (the next song brings its cover again)
@@ -4346,6 +4393,35 @@ jobs:
                    for (auto* sink : meta_) sink->onNowPlaying(NowPlaying{});
                  }
                }
+          diff --git a/src/source/soloist_link.hpp b/src/source/soloist_link.hpp
+          index cbe48f1..7e62373 100644
+          --- a/src/source/soloist_link.hpp
+          +++ b/src/source/soloist_link.hpp
+          @@ -11,6 +11,7 @@
+           // Covers come from i.scdn.co over HTTPS when a CA bundle is readable (else plain HTTP); names
+           // are resolved with a tiny DNS client against `dns` (the payload sandbox has no resolver).
+           #include <atomic>
+          +#include <functional>
+           #include <memory>
+           #include <mutex>
+           #include <string>
+          @@ -28,7 +29,7 @@ class SoloistLink final : public Controllable {
+             static constexpr double kOfflineAfterS = 45;     // unreachable this long: Offline (before: Connecting)
+           
+             SoloistLink(std::string wsHostPort, std::string dnsServer, std::string caBundle, std::vector<MetadataSink*> meta,
+          -              bool autoConnect = true);
+          +              bool autoConnect = true, std::function<bool()> autoConnectAllowed = {});
+             ~SoloistLink() override;
+           
+             void next() override { command("skip_next"); }
+          @@ -56,6 +57,7 @@ class SoloistLink final : public Controllable {
+             std::mutex wsMx_;
+             int fd_ = -1;  // guarded by wsMx_ for writes
+             bool autoConnect_ = true;
+          +  std::function<bool()> autoConnectAllowed_;  // optional: only auto-connect while the target game runs
+             bool deviceKnown_ = false;
+             std::atomic<bool> loggedIn_{false}, active_{false}, wantActive_{false};
+             std::atomic<bool> statusKnown_{false}, playing_{false}, paused_{false}, wantPlay_{false};
           RADIO_PHONE_PATCH
           git apply --check "$RUNNER_TEMP/ppsa01547-full.patch"
           git apply "$RUNNER_TEMP/ppsa01547-full.patch"
