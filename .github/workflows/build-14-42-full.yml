@@ -3493,10 +3493,10 @@ jobs:
            std::vector<uint8_t> httpGet(const std::string& dns, const std::string& url, const HttpOptions& o = {});
           diff --git a/src/phone_fetch.cpp b/src/phone_fetch.cpp
           new file mode 100644
-          index 0000000..9472acb
+          index 0000000..e64cad9
           --- /dev/null
           +++ b/src/phone_fetch.cpp
-          @@ -0,0 +1,457 @@
+          @@ -0,0 +1,484 @@
           +// SPDX-License-Identifier: GPL-3.0-or-later
           +#include "phone_fetch.hpp"
           +
@@ -3505,6 +3505,7 @@ jobs:
           +#include <cstdio>
           +#include <cstring>
           +#include <fstream>
+          +#include <initializer_list>
           +#include <map>
           +#include <set>
           +#include <sstream>
@@ -3688,6 +3689,15 @@ jobs:
           +  return out;
           +}
           +
+          +const json* dig(const json& j, std::initializer_list<const char*> keys) {
+          +  const json* cur = &j;
+          +  for (const char* key : keys) {
+          +    if (!cur->is_object() || !cur->contains(key)) return nullptr;
+          +    cur = &(*cur)[key];
+          +  }
+          +  return cur;
+          +}
+          +
           +}  // namespace
           +
           +PhoneFetch::PhoneFetch(std::string dns, std::string caBundle) : dns_(std::move(dns)), ca_(std::move(caBundle)) {
@@ -3776,8 +3786,12 @@ jobs:
           +  if (start == std::string::npos || end == std::string::npos) return;
           +  const json doc = json::parse(html.substr(start + 1, end - start - 1), nullptr, false);
           +  if (doc.is_discarded() || !doc.is_object()) return;
-          +  const json& entity = doc["props"]["pageProps"]["state"]["data"]["entity"];
-          +  if (!entity.is_object()) return;
+          +  const json* entityPtr = dig(doc, {"props", "pageProps", "state", "data", "entity"});
+          +  if (!entityPtr || !entityPtr->is_object()) {
+          +    logf("phone fetch: %s %s: no embedded entity", type.c_str(), id.c_str());
+          +    return;
+          +  }
+          +  const json& entity = *entityPtr;
           +  std::string title;
           +  if (entity.contains("name") && entity["name"].is_string()) title = entity["name"].get<std::string>();
           +  else if (entity.contains("title") && entity["title"].is_string()) title = entity["title"].get<std::string>();
@@ -3854,8 +3868,13 @@ jobs:
           +      return false;
           +    }
           +    const json doc = json::parse(std::string(bytes.begin(), bytes.end()), nullptr, false);
-          +    if (doc.is_discarded() || !doc.is_object() || !doc.contains("data")) return false;
-          +    const json& sv = doc["data"]["searchV2"];
+          +    if (doc.is_discarded() || !doc.is_object()) return false;
+          +    const json* svPtr = dig(doc, {"data", "searchV2"});
+          +    if (!svPtr || !svPtr->is_object()) {
+          +      logf("phone fetch: search \"%s\" returned no results payload", query.c_str());
+          +      return false;
+          +    }
+          +    const json& sv = *svPtr;
           +    json out = {{"query", query}, {"results", json::array()}};
           +    auto add = [&](int kind, const std::string& title, const std::string& subtitle, const std::string& uri,
           +                   const std::string& imageUrl) {
@@ -3864,36 +3883,44 @@ jobs:
           +      out["results"].push_back({{"kind", kind}, {"title", cleanField(title)}, {"subtitle", cleanField(subtitle)},
           +                                {"uri", uri}, {"art", art}});
           +    };
-          +    if (sv.contains("tracksV2") && sv["tracksV2"].contains("items")) {
+          +    const json* tracks = dig(sv, {"tracksV2", "items"});
+          +    if (tracks && tracks->is_array()) {
           +      int n = 0;
-          +      for (const auto& it : sv["tracksV2"]["items"]) {
-          +        if (!it.contains("item") || !it["item"].contains("data")) continue;
-          +        const json& d = it["item"]["data"];
-          +        if (!d.value("playability", json::object()).value("playable", true)) continue;
+          +      for (const auto& it : *tracks) {
+          +        const json* dPtr = dig(it, {"item", "data"});
+          +        if (!dPtr || !dPtr->is_object()) continue;
+          +        const json& d = *dPtr;
+          +        const json* play = dig(d, {"playability", "playable"});
+          +        if (play && play->is_boolean() && !play->get<bool>()) continue;
           +        std::string img;
-          +        if (d.contains("albumOfTrack")) img = extractImageUrl(d["albumOfTrack"].value("coverArt", json::object()));
+          +        const json* album = dig(d, {"albumOfTrack", "coverArt"});
+          +        if (album) img = extractImageUrl(*album);
           +        const std::string artists = joinArtists(d.value("artists", json::object()));
           +        add(0, d.value("name", std::string()), artists.empty() ? "Song" : artists + " \xc2\xb7 Song",
           +            d.value("uri", std::string()), img);
           +        if (++n >= 10) break;
           +      }
           +    }
-          +    if (sv.contains("albums") && sv["albums"].contains("items")) {
+          +    const json* albums = dig(sv, {"albums", "items"});
+          +    if (albums && albums->is_array()) {
           +      int n = 0;
-          +      for (const auto& it : sv["albums"]["items"]) {
-          +        if (!it.contains("data")) continue;
-          +        const json& d = it["data"];
+          +      for (const auto& it : *albums) {
+          +        const json* dPtr = dig(it, {"data"});
+          +        if (!dPtr || !dPtr->is_object()) continue;
+          +        const json& d = *dPtr;
           +        const std::string artists = joinArtists(d.value("artists", json::object()));
           +        add(1, d.value("name", std::string()), artists.empty() ? "Album" : artists + " \xc2\xb7 Album",
           +            d.value("uri", std::string()), extractImageUrl(d.value("coverArt", json::object())));
           +        if (++n >= 7) break;
           +      }
           +    }
-          +    if (sv.contains("playlists") && sv["playlists"].contains("items")) {
+          +    const json* playlists = dig(sv, {"playlists", "items"});
+          +    if (playlists && playlists->is_array()) {
           +      int n = 0;
-          +      for (const auto& it : sv["playlists"]["items"]) {
-          +        if (!it.contains("data")) continue;
-          +        const json& d = it["data"];
+          +      for (const auto& it : *playlists) {
+          +        const json* dPtr = dig(it, {"data"});
+          +        if (!dPtr || !dPtr->is_object()) continue;
+          +        const json& d = *dPtr;
           +        add(2, d.value("name", std::string()), "Playlist", d.value("uri", std::string()),
           +            extractImagesUrl(d.value("images", json::object())));
           +        if (++n >= 7) break;
