@@ -3493,10 +3493,10 @@ jobs:
            std::vector<uint8_t> httpGet(const std::string& dns, const std::string& url, const HttpOptions& o = {});
           diff --git a/src/phone_fetch.cpp b/src/phone_fetch.cpp
           new file mode 100644
-          index 0000000..e64cad9
+          index 0000000..b3350e7
           --- /dev/null
           +++ b/src/phone_fetch.cpp
-          @@ -0,0 +1,484 @@
+          @@ -0,0 +1,518 @@
           +// SPDX-License-Identifier: GPL-3.0-or-later
           +#include "phone_fetch.hpp"
           +
@@ -3504,6 +3504,7 @@ jobs:
           +#include <chrono>
           +#include <cstdio>
           +#include <cstring>
+          +#include <exception>
           +#include <fstream>
           +#include <initializer_list>
           +#include <map>
@@ -3656,14 +3657,19 @@ jobs:
           +
           +std::string extractImageUrl(const json& coverArt) {
           +  if (!coverArt.is_object() || !coverArt.contains("sources") || !coverArt["sources"].is_array()) return {};
-          +  const json* best = nullptr;
+          +  std::string first;
           +  for (const auto& s : coverArt["sources"]) {
           +    if (!s.is_object() || !s.contains("url") || !s["url"].is_string()) continue;
-          +    if (!best) best = &s;
-          +    const int w = s.value("width", 0);
-          +    if (w <= 320 && s.value("height", 0) <= 320) best = &s;
+          +    const std::string url = s["url"].get<std::string>();
+          +    if (url.empty()) continue;
+          +    if (first.empty()) first = url;
+          +    const json& w = s.contains("width") ? s["width"] : json();
+          +    if (w.is_number()) {
+          +      const int width = w.get<int>();
+          +      if (width >= 250 && width <= 640) return url;
+          +    }
           +  }
-          +  return best ? (*best)["url"].get<std::string>() : std::string();
+          +  return first;
           +}
           +
           +std::string extractImagesUrl(const json& images) {
@@ -3809,6 +3815,21 @@ jobs:
           +      if (out.size() > 30000) break;
           +    }
           +  }
+          +  std::string imageUrl;
+          +  if (const json* ca = dig(entity, {"coverArt"})) imageUrl = extractImageUrl(*ca);
+          +  if (imageUrl.empty()) {
+          +    if (const json* vi = dig(entity, {"visualIdentity", "image"})) imageUrl = extractImageUrl(*vi);
+          +  }
+          +  if (imageUrl.empty()) {
+          +    if (const json* im = dig(entity, {"images", "items"})) imageUrl = extractImagesUrl(*im);
+          +  }
+          +  if (!imageUrl.empty()) {
+          +    const std::string key = artKeyFor(imageUrl);
+          +    const std::string coverPath = outPath.substr(0, outPath.size() - 4) + "_cover.txt";
+          +    if (writeAtomic(coverPath, key.data(), key.size())) {
+          +      logf("phone fetch: %s %s cover %s", type.c_str(), id.c_str(), key.c_str());
+          +    }
+          +  }
           +  if (writeAtomic(outPath, out.data(), out.size())) {
           +    logf("phone fetch: %s %s -> %s (%u bytes)", type.c_str(), id.c_str(), cleanField(title).c_str(),
           +         unsigned(out.size()));
@@ -3945,7 +3966,13 @@ jobs:
           +      const uint64_t now = msNow();
           +      if (!query.empty() && query != lastQuery && now >= nextSearchAt) {
           +        nextSearchAt = now + 4000;
-          +        if (runSearch(query)) lastQuery = query;
+          +        try {
+          +          if (runSearch(query)) lastQuery = query;
+          +        } catch (const std::exception& e) {
+          +          logf("phone fetch: search exception: %s", e.what());
+          +        } catch (...) {
+          +          logf("phone fetch: search exception");
+          +        }
           +      } else if (query.empty()) {
           +        lastQuery.clear();
           +      }
@@ -3958,21 +3985,28 @@ jobs:
           +      const char kind = line[0];
           +      const std::string id = line.substr(2);
           +      if (!safeId(id)) continue;
-          +      std::string out, reqKind;
+          +      std::string out, reqKind, coverOut;
           +      if (kind == 'C') out = std::string(kCoversDir) + "/" + id + ".rgba";
           +      else if (kind == 'P' || kind == 'A') {
           +        reqKind = kind == 'P' ? "playlist" : "album";
           +        out = std::string(kDetailsDir) + "/" + reqKind + "_" + id + ".txt";
+          +        coverOut = out.substr(0, out.size() - 4) + "_cover.txt";
           +      } else {
           +        continue;
           +      }
-          +      if (exists(out)) continue;
+          +      if (exists(out) && (coverOut.empty() || exists(coverOut))) continue;
           +      const uint64_t now = msNow();
           +      auto it = retryAt.find(out);
           +      if (it != retryAt.end() && now < it->second) continue;
           +      retryAt[out] = now + 60000;
-          +      if (kind == 'C') fetchCover(id, out);
-          +      else fetchDetail(reqKind, id, out);
+          +      try {
+          +        if (kind == 'C') fetchCover(id, out);
+          +        else fetchDetail(reqKind, id, out);
+          +      } catch (const std::exception& e) {
+          +        logf("phone fetch: exception: %s", e.what());
+          +      } catch (...) {
+          +        logf("phone fetch: exception");
+          +      }
           +    }
           +    for (int i = 0; i < 12 && running_.load(); ++i) {
           +      std::this_thread::sleep_for(std::chrono::milliseconds(25));
