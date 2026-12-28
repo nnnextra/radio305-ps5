@@ -838,7 +838,7 @@ class PhoneObjects {
 
     void forget() { __builtin_memset(static_cast<void *>(this), 0, sizeof *this); }
 
-    void draw(const PhoneView &phone) const {
+    void draw(const PhoneView &phone) {
         background_.clear();
         background_.drawRound({.x = 0.0F, .y = 0.0F, .width = 512.0F, .height = 1024.0F}, 0.0F, 0x0B0D0C, 1.0);
         accent_.clear();
@@ -878,6 +878,8 @@ class PhoneObjects {
         placeLine(hint_,
                   {.x = 30.0F, .y = 900.0F, .width = 452.0F, .height = 70.0F}, "$font15", 13, "B3B3B3",
                   "Left/Right: prev/next   Triangle: play/pause   Square: connect   Circle: back", false);
+        /* The stock phone rebuilds its root every frame; move our screen to the front again. */
+        static_cast<void>(root_.addChild(screen_));
     }
 
   private:
