@@ -1298,13 +1298,19 @@ uint32_t phonePadInput(uint32_t held) {
             sound = 0x5e1d47a4u;
             haptic = 100;
         } else if ((pressed & buttons::l1) != 0) {
-            requestPhoneCommand(PhoneControl::Command::Previous);
+            const int32_t base = page == 3 ? navPage : page;
+            page = ((base >= 0 && base <= 2 ? base : 0) + 2) % 3;
+            row = 0;
+            index = page == 0 ? 2 : 0;
             sound = 0x5e1d47a4u;
-            haptic = 100;
+            haptic = 90;
         } else if ((pressed & buttons::r1) != 0) {
-            requestPhoneCommand(PhoneControl::Command::Next);
+            const int32_t base = page == 3 ? navPage : page;
+            page = ((base >= 0 && base <= 2 ? base : 0) + 1) % 3;
+            row = 0;
+            index = page == 0 ? 2 : 0;
             sound = 0x5e1d47a4u;
-            haptic = 100;
+            haptic = 90;
         }
         if (row != __atomic_load_n(&focusRow, __ATOMIC_RELAXED)) {
             __atomic_store_n(&focusRow, row, __ATOMIC_RELEASE);

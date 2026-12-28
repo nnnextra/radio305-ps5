@@ -1291,9 +1291,9 @@ class PhoneObjects {
         formatPhoneTime(total, duration);
         const char *title = phone.title[0] ? phone.title : "Nothing playing";
         const char *artist = phone.artist[0] ? phone.artist : (phone.title[0] ? "" : "Open Spotify and pick a song");
-        const char *hint = row == 1 ? "Left / Right  Seek     Down  Transport     Circle  Back"
+        const char *hint = row == 1 ? "Left / Right  Seek     Down  Transport     L1 / R1  Tabs"
                                     : (row == 2 ? "Left / Right  Tab     Cross  Open     Circle  Back"
-                                                : "D-pad Move   Cross Select   Triangle Play   Down  Nav");
+                                                : "L1 / R1  Tabs   D-pad Move   Cross Select   Triangle Play");
         size_t titleLength = 0;
         while (title[titleLength] && titleLength < 80) {
             titleLength++;
@@ -1439,9 +1439,9 @@ class PhoneObjects {
                                "$font15", 15, "BAC3BD", item.subtitle, false, "left");
             }
         }
-        const char *hint = row == 0 ? "Cross  Type     Down  Results     Circle  Back"
+        const char *hint = row == 0 ? "Cross  Type     Down  Results     L1 / R1  Tabs"
                                     : (row == 2 ? "Left / Right  Tab     Cross  Open     Circle  Back"
-                                                : "Up/Down Move   Cross Play   Circle  Back");
+                                                : "Up/Down Move   Cross Play   L1 / R1  Tabs");
         placePhoneText(appHint_, {.x = 8.0F, .y = 792.0F, .width = 496.0F, .height = 26.0F}, "$font15", 12,
                        "93A099", hint, false, "center");
         drawBottomNav(page, row, phoneFocusIndex());
@@ -1539,7 +1539,7 @@ class PhoneObjects {
             }
         }
         const char *hint = row == 2 ? "Left / Right  Tab     Cross  Open     Circle  Back"
-                                    : "D-pad Move   Cross Open   Down  Nav     Circle  Back";
+                                    : "D-pad Move   Cross Open   L1 / R1  Tabs   Down  Nav";
         placePhoneText(appHint_, {.x = 8.0F, .y = 792.0F, .width = 496.0F, .height = 26.0F}, "$font15", 12,
                        "93A099", hint, false, "center");
         drawBottomNav(page, row, phoneFocusIndex());
@@ -1646,7 +1646,7 @@ class PhoneObjects {
             }
         }
         const char *hint = row == 2 ? "Left / Right  Tab     Cross  Open     Circle  Back"
-                                    : "Up/Down Select   Cross Play Track   Down Nav   Circle Back";
+                                    : "Up/Down Select   Cross Play Track   L1 / R1  Tabs";
         placePhoneText(appHint_, {.x = 8.0F, .y = 792.0F, .width = 496.0F, .height = 26.0F}, "$font15", 12,
                        "93A099", hint, false, "center");
         drawBottomNav(navPage, row, phoneFocusIndex());
